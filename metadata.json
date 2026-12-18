@@ -1,0 +1,6 @@
+{
+  "name": "แผนที่ 3 มิติ โรงเรียนสามบ่อวิทยา",
+  "description": "เว็บแอปพลิเคชันแผนที่โรงเรียนสามบ่อวิทยา 3 มิติแบบโต้ตอบได้ สไตล์ Low-Poly พร้อมระบบปรับเวลา กลางวัน-กลางคืน",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
