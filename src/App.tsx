@@ -1,14 +1,16 @@
-import { useCallback, useMemo, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useCallback, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   ChevronLeft,
   ChevronRight,
   Clock,
   Compass,
+  DoorOpen,
   Eye,
   EyeOff,
   Hand,
   Layers,
+  LogOut,
   MapPin,
   Moon,
   RotateCcw,
@@ -23,6 +25,7 @@ import {
 import {
   CAMPUS_LANDMARKS,
   CampusZone,
+  COMPLEX_QUICK_ROOMS,
   OVERVIEW_CAMERA,
   ZONE_META,
 } from './scene/campusData';
@@ -32,7 +35,16 @@ import {
   CameraZoomCommand,
   MapInteractionMode,
   SchoolSceneCanvas,
+  WalkInCommand,
+  WalkInStatus,
 } from './scene/SchoolSceneCanvas';
+
+const WALK_IN_STATUS_TEXT: Record<Exclude<WalkInStatus, 'idle'>, string> = {
+  walking_to_door: 'นักเรียนกำลังเดินนำทางไปที่ประตูห้อง...',
+  opening_door: 'นักเรียนกำลังเปิดประตูห้องเข้าไป...',
+  entering: 'กำลังเดินผ่านประตูเข้าสู่ภายในห้อง...',
+  inside: 'เข้ามาภายในห้องแล้ว · ลากเพื่อหมุนดู 360°',
+};
 
 const ZONE_ORDER: CampusZone[] = [
   'front',
@@ -82,6 +94,49 @@ function formatTimeDisplay(hour: number): { clock: string; period: string } {
   return { clock, period };
 }
 
+class CanvasErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('3D scene error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full h-full flex items-center justify-center bg-slate-900 text-white p-6">
+          <div className="max-w-sm text-center space-y-3 rounded-xl border border-slate-700 bg-slate-800/90 p-5 shadow-lg">
+            <h2 className="font-display text-lg font-semibold">
+              เกิดข้อผิดพลาดในการแสดงผลแผนที่ 3 มิติ
+            </h2>
+            <p className="text-sm text-slate-300">
+              กรุณากดโหลดหน้าแผนที่ใหม่เพื่อให้ระบบกลับมาทำงานตามปกติ
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium transition-colors cursor-pointer"
+            >
+              โหลดหน้าแผนที่ใหม่
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [timeOfDay, setTimeOfDay] = useState<number>(11.0);
   const [selectedLandmarkId, setSelectedLandmarkId] = useState<string | null>(
@@ -105,6 +160,10 @@ export default function App() {
     factor: 1,
     nonce: 0,
   });
+  const walkInNonceRef = useRef(0);
+  const [walkInCommand, setWalkInCommand] = useState<WalkInCommand | null>(null);
+  const [walkInStatus, setWalkInStatus] = useState<WalkInStatus>('idle');
+  const [walkInRoomId, setWalkInRoomId] = useState<string | null>(null);
 
   const isNight = timeOfDay >= 18.2 || timeOfDay < 5.8;
   const isSchoolHours = timeOfDay >= 8.5 && timeOfDay <= 16.0;
@@ -131,40 +190,29 @@ export default function App() {
     selectedLandmarkId === 'building_2' ||
     (selectedLandmarkId?.startsWith('b2_') ?? false);
 
+  const handleWalkInStatusChange = useCallback(
+    (status: WalkInStatus, roomId: string | null) => {
+      setWalkInStatus(status);
+      setWalkInRoomId(roomId);
+    },
+    [],
+  );
+
   const handleSelectLandmark = useCallback((id: string) => {
     const found = CAMPUS_LANDMARKS.find((lm) => lm.id === id);
     if (!found) return;
     setSelectedLandmarkId(id);
-    if (
-      id === 'b1_computer_1' ||
-      id === 'b1_computer_2' ||
-      id === 'b1_classroom'
-    ) {
-      setB1InteriorView('floor2');
-      setB2InteriorView('none');
-    } else if (id === 'b1_director' || id === 'b1_banburi') {
-      setB1InteriorView('floor1');
-      setB2InteriorView('none');
-    } else if (
-      id === 'b2_library' ||
-      id === 'b2_sci_lab' ||
-      id === 'b2_sci_media'
-    ) {
-      setB1InteriorView('none');
-      setB2InteriorView('floor1');
-    } else if (
-      id === 'b2_m3' ||
-      id === 'b2_m4' ||
-      id === 'b2_m5' ||
-      id === 'b2_m6' ||
-      id === 'b2_buddhism'
-    ) {
-      setB1InteriorView('none');
-      setB2InteriorView('floor2');
-    } else {
-      setB1InteriorView('none');
-      setB2InteriorView('none');
+    setB1InteriorView('none');
+    setB2InteriorView('none');
+    setRightOpen(false);
+
+    if (found.enterable) {
+      walkInNonceRef.current += 1;
+      setWalkInCommand({ roomId: id, nonce: walkInNonceRef.current });
+      return;
     }
+
+    setWalkInCommand(null);
     setCameraCommand((prev) => ({
       cameraPos: found.cameraPos,
       targetPos: found.targetPos,
@@ -172,7 +220,41 @@ export default function App() {
     }));
   }, []);
 
+  const handleReenterRoom = useCallback((roomId: string) => {
+    setSelectedLandmarkId(roomId);
+    setB1InteriorView('none');
+    setB2InteriorView('none');
+    setRightOpen(false);
+    walkInNonceRef.current += 1;
+    setWalkInCommand({ roomId, nonce: walkInNonceRef.current });
+  }, []);
+
+  const handleStepOutside = useCallback(() => {
+    if (!selectedLandmark) return;
+    setWalkInCommand(null);
+    setB1InteriorView('none');
+    setB2InteriorView('none');
+    const parent = selectedLandmark.parentGroupId
+      ? CAMPUS_LANDMARKS.find((lm) => lm.id === selectedLandmark.parentGroupId)
+      : undefined;
+    if (parent) {
+      setSelectedLandmarkId(parent.id);
+      setCameraCommand((prev) => ({
+        cameraPos: parent.cameraPos,
+        targetPos: parent.targetPos,
+        nonce: prev.nonce + 1,
+      }));
+    } else {
+      setCameraCommand((prev) => ({
+        cameraPos: selectedLandmark.cameraPos,
+        targetPos: selectedLandmark.targetPos,
+        nonce: prev.nonce + 1,
+      }));
+    }
+  }, [selectedLandmark]);
+
   const handleChangeB1Floor = useCallback((view: BuildingInteriorView) => {
+    setWalkInCommand(null);
     setB1InteriorView(view);
     setB2InteriorView('none');
     const b1 = CAMPUS_LANDMARKS.find((lm) => lm.id === 'building_1');
@@ -200,6 +282,7 @@ export default function App() {
   }, []);
 
   const handleChangeB2Floor = useCallback((view: BuildingInteriorView) => {
+    setWalkInCommand(null);
     setB2InteriorView(view);
     setB1InteriorView('none');
     const b2 = CAMPUS_LANDMARKS.find((lm) => lm.id === 'building_2');
@@ -227,6 +310,7 @@ export default function App() {
   }, []);
 
   const handleOverview = useCallback(() => {
+    setWalkInCommand(null);
     setSelectedLandmarkId(null);
     setB1InteriorView('none');
     setB2InteriorView('none');
@@ -254,17 +338,21 @@ export default function App() {
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-sky-200">
       {/* Full-Screen Interactive 3D Map */}
-      <SchoolSceneCanvas
-        timeOfDay={timeOfDay}
-        selectedLandmarkId={selectedLandmarkId}
-        showLabels={showLabels}
-        interactionMode={interactionMode}
-        b1InteriorView={b1InteriorView}
-        b2InteriorView={b2InteriorView}
-        cameraCommand={cameraCommand}
-        zoomCommand={zoomCommand}
-        onSelectLandmark={handleSelectLandmark}
-      />
+      <CanvasErrorBoundary>
+        <SchoolSceneCanvas
+          timeOfDay={timeOfDay}
+          selectedLandmarkId={selectedLandmarkId}
+          showLabels={showLabels}
+          interactionMode={interactionMode}
+          b1InteriorView={b1InteriorView}
+          b2InteriorView={b2InteriorView}
+          cameraCommand={cameraCommand}
+          zoomCommand={zoomCommand}
+          walkInCommand={walkInCommand}
+          onSelectLandmark={handleSelectLandmark}
+          onWalkInStatusChange={handleWalkInStatusChange}
+        />
+      </CanvasErrorBoundary>
 
       {/* Top-Left Compact Header + Quick Actions */}
       <header
@@ -382,7 +470,14 @@ export default function App() {
                                 : group.meta.dotColor,
                             }}
                           />
-                          <span className="truncate">{lm.shortName}</span>
+                          <span className="truncate flex-1">{lm.shortName}</span>
+                          {lm.enterable && (
+                            <DoorOpen
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                active ? 'text-white/90' : 'text-emerald-600'
+                              }`}
+                            />
+                          )}
                         </button>
                       );
                     })}
@@ -665,14 +760,19 @@ export default function App() {
         </button>
       </div>
 
-      {/* Bottom-Center Selected Landmark Detail Card */}
+      {/* Right-Side Selected Landmark / Room Detail Card (leaves center 3D view clear) */}
       {selectedLandmark ? (
-        <div
-          className={`absolute bottom-20 xl:bottom-5 left-1/2 -translate-x-1/2 z-30 w-[min(470px,92vw)] rounded-xl border shadow-lg p-4 transition-colors duration-200 ${surfaceClass}`}
+        <aside
+          aria-label="รายละเอียดสถานที่และห้อง"
+          className={`absolute right-4 z-30 w-[min(328px,88vw)] rounded-xl border shadow-lg p-3.5 overflow-y-auto campus-scroll transition-colors duration-200 ${
+            rightOpen
+              ? 'bottom-[4.75rem] max-h-[max(180px,calc(100vh-28.5rem))]'
+              : 'top-16 max-h-[calc(100vh-8.75rem)]'
+          } ${surfaceClass}`}
         >
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className={`text-xs font-medium ${mutedTextClass}`}>
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className={`text-[11px] font-medium ${mutedTextClass}`}>
                 {selectedLandmark.zoneLabel}
               </div>
               <h2 className="font-display text-base font-semibold leading-snug">
@@ -682,6 +782,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setWalkInCommand(null);
                 setSelectedLandmarkId(null);
                 setB1InteriorView('none');
                 setB2InteriorView('none');
@@ -702,6 +803,75 @@ export default function App() {
           >
             {selectedLandmark.description}
           </p>
+
+          {selectedLandmark.enterable && (
+            <div className={`mt-3 pt-3 border-t space-y-2.5 ${dividerClass}`}>
+              <div
+                className={`flex items-center gap-2 text-xs font-medium px-2.5 py-2 rounded-lg border ${
+                  isNight
+                    ? 'bg-emerald-950/50 border-emerald-800/70 text-emerald-300'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                <DoorOpen className="w-4 h-4 shrink-0" />
+                <span>
+                  {walkInRoomId === selectedLandmark.id && walkInStatus !== 'idle'
+                    ? WALK_IN_STATUS_TEXT[walkInStatus]
+                    : 'กดปุ่มด้านล่างเพื่อให้นักเรียนเดินไปเปิดประตูนำเข้าชมห้อง'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleReenterRoom(selectedLandmark.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors bg-emerald-600 text-white hover:bg-emerald-700"
+                >
+                  <DoorOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span>เปิดประตูนำเข้าห้องอีกครั้ง</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStepOutside}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    isNight
+                      ? 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>ออกมานอกประตู</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {COMPLEX_QUICK_ROOMS[selectedLandmark.id] && (
+            <div className={`mt-3 pt-3 border-t space-y-2 ${dividerClass}`}>
+              <div className="flex items-center gap-1.5">
+                <DoorOpen className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="text-xs font-semibold whitespace-nowrap">
+                  เปิดประตูเข้าชมห้องย่อย
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {COMPLEX_QUICK_ROOMS[selectedLandmark.id].map((room) => (
+                  <button
+                    key={room.id}
+                    type="button"
+                    onClick={() => handleSelectLandmark(room.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      isNight
+                        ? 'bg-emerald-900/60 text-emerald-200 hover:bg-emerald-800/80 border border-emerald-700/60'
+                        : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200'
+                    }`}
+                  >
+                    <DoorOpen className="w-3 h-3 shrink-0" />
+                    <span>{room.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {(isBuilding1Context || isBuilding2Context) && (
             <div className={`mt-3 pt-3 border-t space-y-2.5 ${dividerClass}`}>
@@ -805,7 +975,7 @@ export default function App() {
               <span>กลับภาพรวมโรงเรียน</span>
             </button>
           </div>
-        </div>
+        </aside>
       ) : (
         <div
           className={`pointer-events-none hidden xl:block absolute bottom-4 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-lg border text-xs whitespace-nowrap shadow-sm ${surfaceClass}`}

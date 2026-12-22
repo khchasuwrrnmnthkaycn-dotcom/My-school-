@@ -15,6 +15,51 @@ export interface CampusWalker {
   phase: number;
 }
 
+export interface DoorPivotSpec {
+  pivot: THREE.Group;
+  closedAngle: number;
+  openAngle: number;
+}
+
+export interface DoorAnimator {
+  pivots: DoorPivotSpec[];
+  currentOpen: number;
+  targetOpen: number;
+}
+
+export interface RoomEntryWaypoints {
+  id: string;
+  doorKey: string;
+  approachPos: [number, number, number];
+  doorFrontPos: [number, number, number];
+  insidePos: [number, number, number];
+  camOutsidePos: [number, number, number];
+  camDoorPos: [number, number, number];
+  camInsidePos: [number, number, number];
+  camInsideLook: [number, number, number];
+}
+
+export interface GuideStudentRig {
+  group: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+}
+
+export interface PendingRoomEntry {
+  id: string;
+  doorKey: string;
+  localGroup: THREE.Object3D;
+  approach: THREE.Vector3;
+  doorFront: THREE.Vector3;
+  inside: THREE.Vector3;
+  camOutside: THREE.Vector3;
+  camDoor: THREE.Vector3;
+  camInside: THREE.Vector3;
+  camInsideLook: THREE.Vector3;
+}
+
 export interface BuildSceneResult {
   clickables: THREE.Object3D[];
   flagMesh: THREE.Mesh;
@@ -39,6 +84,9 @@ export interface BuildSceneResult {
   yumVendorsGroup: THREE.Group;
   yumVendors: THREE.Group[];
   flagAssemblyGroup: THREE.Group;
+  doorAnimators: Record<string, DoorAnimator>;
+  roomEntries: Record<string, RoomEntryWaypoints>;
+  guideStudent: GuideStudentRig;
 }
 
 function trackGeo<T extends THREE.BufferGeometry>(
@@ -70,6 +118,59 @@ function registerClickable(
   clickables.push(group);
 }
 
+function buildWallWithDoorways(
+  parent: THREE.Group,
+  wallWidth: number,
+  wallBottomY: number,
+  wallTopY: number,
+  wallZ: number,
+  thickness: number,
+  mat: THREE.Material,
+  doorways: Array<{ x: number; w: number; h: number; baseY: number }>,
+  disposables: NightLightRefs['disposables'],
+) {
+  const sorted = [...doorways].sort((a, b) => a.x - b.x);
+  const fullH = wallTopY - wallBottomY;
+  let cursor = -wallWidth / 2;
+
+  for (const dw of sorted) {
+    const gapL = dw.x - dw.w / 2;
+    const gapR = dw.x + dw.w / 2;
+    if (gapL - cursor > 0.03) {
+      const segW = gapL - cursor;
+      const pier = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(segW, fullH, thickness), disposables),
+        mat,
+      );
+      pier.position.set(cursor + segW / 2, wallBottomY + fullH / 2, wallZ);
+      parent.add(pier);
+    }
+    const doorTop = dw.baseY + dw.h;
+    if (wallTopY - doorTop > 0.03) {
+      const lintelH = wallTopY - doorTop;
+      const lintel = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(dw.w, lintelH, thickness), disposables),
+        mat,
+      );
+      lintel.position.set(dw.x, doorTop + lintelH / 2, wallZ);
+      parent.add(lintel);
+    }
+    cursor = Math.max(cursor, gapR);
+  }
+
+  const endW = wallWidth / 2 - cursor;
+  if (endW > 0.03) {
+    const pier = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(endW, fullH, thickness), disposables),
+      mat,
+    );
+    pier.position.set(cursor + endW / 2, wallBottomY + fullH / 2, wallZ);
+    parent.add(pier);
+  }
+}
+
+const MAX_NIGHT_POINT_LIGHTS = 10;
+
 function addNightPointLight(
   parent: THREE.Object3D,
   x: number,
@@ -80,6 +181,7 @@ function addNightPointLight(
   distance: number,
   nightRefs: NightLightRefs,
 ) {
+  if (nightRefs.pointLights.length >= MAX_NIGHT_POINT_LIGHTS) return;
   const light = new THREE.PointLight(color, 0, distance, 1.6);
   light.position.set(x, y, z);
   light.castShadow = false;
@@ -255,6 +357,8 @@ export function buildCampusScene(
 ): BuildSceneResult {
   const clickables: THREE.Object3D[] = [];
   const waterMeshes: THREE.Mesh[] = [];
+  const doorAnimators: Record<string, DoorAnimator> = {};
+  const pendingEntries: PendingRoomEntry[] = [];
   const d = nightRefs.disposables;
 
   // ============================================================================
@@ -269,33 +373,109 @@ export function buildCampusScene(
   worldGround.receiveShadow = true;
   scene.add(worldGround);
 
-  // Smooth rolling distant hills framing the horizon (natural outdoor perimeter)
-  const hillMat = new THREE.MeshStandardMaterial({
-    color: 0x74be5c,
-    roughness: 0.92,
+  // Layered Panoramic Tropical Mountain Ridge & Foothills framing the entire horizon
+  const nearHillMat = new THREE.MeshStandardMaterial({
+    color: 0x3d6e42,
+    roughness: 0.96,
+    metalness: 0.0,
   });
-  d.materials.push(hillMat);
-  const hillPositions: Array<[number, number, number, number]> = [
-    [-145, -125, 38, 16],
-    [-40, -145, 48, 20],
-    [78, -135, 42, 18],
-    [155, -85, 36, 15],
-    [-160, 20, 40, 14],
-    [162, 35, 38, 15],
-    [-135, 155, 34, 13],
-    [135, 155, 36, 14],
+  const midHillMat = new THREE.MeshStandardMaterial({
+    color: 0x4c7c5a,
+    roughness: 0.97,
+    metalness: 0.0,
+  });
+  const farHillMat = new THREE.MeshStandardMaterial({
+    color: 0x628c80,
+    roughness: 0.98,
+    metalness: 0.0,
+  });
+  d.materials.push(nearHillMat, midHillMat, farHillMat);
+
+  const nearRidges: Array<[number, number, number, number, number]> = [
+    [-128, -112, 48, 17, 1.35],
+    [-64, -124, 52, 21, 1.45],
+    [8, -128, 56, 19, 1.4],
+    [76, -122, 50, 22, 1.35],
+    [136, -98, 46, 16, 1.25],
+    [-148, -28, 46, 15, 1.3],
+    [-152, 44, 44, 14, 1.25],
+    [152, -16, 46, 16, 1.3],
+    [154, 54, 44, 15, 1.25],
+    [-118, 156, 48, 15, 1.35],
+    [118, 158, 46, 16, 1.35],
+    [0, 172, 62, 14, 1.5],
   ];
-  hillPositions.forEach(([hx, hz, radius, height]) => {
+  nearRidges.forEach(([hx, hz, radius, height, stretchX]) => {
     const hill = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(radius, 22, 12, 0, Math.PI * 2, 0, Math.PI / 2), d),
-      hillMat,
+      trackGeo(new THREE.SphereGeometry(radius, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2), d),
+      nearHillMat,
     );
-    hill.scale.set(1.2, height / radius, 1.0);
-    hill.position.set(hx, -0.1, hz);
-    hill.rotation.y = hx * 0.1;
+    hill.scale.set(stretchX, height / radius, 0.92);
+    hill.position.set(hx, -0.3, hz);
+    hill.rotation.y = Math.atan2(-hx, -hz);
     hill.receiveShadow = true;
     scene.add(hill);
   });
+
+  const farRidges: Array<[number, number, number, number]> = [
+    [-175, -155, 78, 34],
+    [-85, -182, 86, 42],
+    [18, -186, 92, 38],
+    [122, -172, 84, 44],
+    [195, -96, 76, 32],
+    [-204, -64, 78, 30],
+    [-208, 72, 74, 26],
+    [206, 76, 76, 28],
+    [-92, 205, 82, 26],
+    [88, 208, 84, 27],
+  ];
+  farRidges.forEach(([hx, hz, radius, height]) => {
+    const hill = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(radius, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2), d),
+      hx % 2 === 0 ? midHillMat : farHillMat,
+    );
+    hill.scale.set(1.42, height / radius, 0.85);
+    hill.position.set(hx, -0.5, hz);
+    hill.rotation.y = Math.atan2(-hx, -hz);
+    scene.add(hill);
+  });
+
+  // Soft distant tree-canopy treeline clusters along outer northern & flank foothills
+  const treelineMat = new THREE.MeshStandardMaterial({
+    color: 0x356438,
+    roughness: 0.94,
+    metalness: 0.0,
+  });
+  d.materials.push(treelineMat);
+  const treelineGeo = trackGeo(new THREE.DodecahedronGeometry(3.2, 1), d);
+  const treelineCount = 64;
+  const treelineMesh = new THREE.InstancedMesh(treelineGeo, treelineMat, treelineCount);
+  const tlDummy = new THREE.Object3D();
+  const tlColor = new THREE.Color();
+  for (let i = 0; i < treelineCount; i++) {
+    const angle = (i / treelineCount) * Math.PI * 2;
+    const rad = 98 + ((i * 37) % 24);
+    const tx = Math.cos(angle) * rad;
+    const tz = Math.sin(angle) * rad;
+    // Keep front highway corridor completely clear
+    if (tz > 50 && tz < 76) {
+      tlDummy.position.set(tx, -20, tz);
+      tlDummy.scale.setScalar(0.01);
+    } else {
+      const s = 1.05 + ((i * 19) % 10) * 0.14;
+      tlDummy.position.set(tx, s * 1.45, tz);
+      tlDummy.scale.set(s * 1.25, s * 0.88, s * 1.15);
+    }
+    tlDummy.rotation.y = i * 0.7;
+    tlDummy.updateMatrix();
+    treelineMesh.setMatrixAt(i, tlDummy.matrix);
+    tlColor.setHSL(0.31 + ((i * 13) % 7) * 0.008, 0.34, 0.28 + ((i * 17) % 5) * 0.025);
+    treelineMesh.setColorAt(i, tlColor);
+  }
+  treelineMesh.instanceMatrix.needsUpdate = true;
+  if (treelineMesh.instanceColor) treelineMesh.instanceColor.needsUpdate = true;
+  treelineMesh.computeBoundingSphere();
+  scene.add(treelineMesh);
 
   // Campus main lawn ground
   const campusBase = new THREE.Mesh(
@@ -1041,13 +1221,71 @@ export function buildCampusScene(
     });
   });
 
-  // Food counter + colorful stall awnings along back
+  // Food counter + colorful stall awnings, glass food cabinets, pots & menu boards
   const counter = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(14.0, 1.15, 1.5), d),
     mats.wallCream,
   );
   counter.position.set(0, 0.95, -2.6);
   canteenGroup.add(counter);
+
+  const counterTopMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    roughness: 0.25,
+    metalness: 0.65,
+  });
+  const glassCabinetMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe0f2fe,
+    roughness: 0.08,
+    transparent: true,
+    opacity: 0.42,
+  });
+  const menuBoardMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    roughness: 0.35,
+    emissive: 0xfef08a,
+    emissiveIntensity: 0.25,
+  });
+  const ceramicPlateMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3 });
+  const curryOrangeMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.45 });
+  const greenVegMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.5 });
+  const drinkPinkMat = new THREE.MeshStandardMaterial({
+    color: 0xf43f5e,
+    roughness: 0.15,
+    transparent: true,
+    opacity: 0.85,
+  });
+  const drinkGreenMat = new THREE.MeshStandardMaterial({
+    color: 0x22c55e,
+    roughness: 0.15,
+    transparent: true,
+    opacity: 0.85,
+  });
+  d.materials.push(
+    counterTopMat,
+    glassCabinetMat,
+    menuBoardMat,
+    ceramicPlateMat,
+    curryOrangeMat,
+    greenVegMat,
+    drinkPinkMat,
+    drinkGreenMat,
+  );
+
+  const counterTop = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(14.1, 0.08, 1.56), d),
+    counterTopMat,
+  );
+  counterTop.position.set(0, 1.55, -2.6);
+  canteenGroup.add(counterTop);
+
+  // Back tiled wall behind stalls
+  const backStallWall = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(14.4, 2.35, 0.2), d),
+    mats.wallWhite,
+  );
+  backStallWall.position.set(0, 1.58, -3.42);
+  canteenGroup.add(backStallWall);
 
   const awningMats = [mats.blueRoof, mats.thaiRoofOrange, mats.fenceGreen, mats.carRed];
   [-5.1, -1.7, 1.7, 5.1].forEach((ax, idx) => {
@@ -1058,9 +1296,96 @@ export function buildCampusScene(
     awning.position.set(ax, 2.55, -2.2);
     awning.rotation.x = 0.32;
     canteenGroup.add(awning);
+
+    // Glowing stall menu board on back wall
+    const menuBoard = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.55, 0.56, 0.08), d),
+      menuBoardMat,
+    );
+    menuBoard.position.set(ax, 2.38, -3.28);
+    canteenGroup.add(menuBoard);
+
+    if (idx < 3) {
+      // Glass food display cabinet with colorful curry/rice trays inside
+      const cabinet = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(2.15, 0.58, 0.62), d),
+        glassCabinetMat,
+      );
+      cabinet.position.set(ax - 0.15, 1.88, -2.35);
+      canteenGroup.add(cabinet);
+
+      [-0.65, 0, 0.65].forEach((trayOff, tIdx) => {
+        const tray = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.46, 0.1, 0.42), d),
+          counterTopMat,
+        );
+        tray.position.set(ax - 0.15 + trayOff, 1.66, -2.35);
+        canteenGroup.add(tray);
+
+        const foodMound = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.16, 0.19, 0.08, 8), d),
+          tIdx === 0 ? curryOrangeMat : tIdx === 1 ? greenVegMat : mats.thaiRoofGold,
+        );
+        foodMound.position.set(ax - 0.15 + trayOff, 1.72, -2.35);
+        canteenGroup.add(foodMound);
+      });
+
+      // Stainless soup/rice pot + ladle beside cabinet
+      const pot = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.22, 0.2, 0.28, 10), d),
+        counterTopMat,
+      );
+      pot.position.set(ax + 1.18, 1.73, -2.55);
+      canteenGroup.add(pot);
+    } else {
+      // 4th stall: Beverage & Dessert bar with glowing juice dispenser jars
+      [
+        [-0.85, drinkPinkMat],
+        [-0.25, mats.carYellow],
+        [0.35, drinkGreenMat],
+        [0.95, curryOrangeMat],
+      ].forEach(([jx, jMat]) => {
+        const jar = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.18, 0.18, 0.44, 10), d),
+          jMat as THREE.Material,
+        );
+        jar.position.set(ax + (jx as number), 1.82, -2.38);
+        canteenGroup.add(jar);
+      });
+    }
   });
 
-  // Cute dining tables & benches
+  // Stainless drinking water dispenser station by West pillar
+  const coolerBody = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.95, 1.35, 0.56), d),
+    counterTopMat,
+  );
+  coolerBody.position.set(-7.15, 1.07, 0.25);
+  canteenGroup.add(coolerBody);
+  [-0.24, 0, 0.24].forEach((tapOff) => {
+    const tap = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.06, 0.08, 0.14), d),
+      mats.blueRoof,
+    );
+    tap.position.set(-6.64, 1.18, 0.25 + tapOff);
+    canteenGroup.add(tap);
+  });
+
+  // 3-color recycling & food waste sorting bins near entrance
+  [
+    [1.8, mats.fenceGreen],
+    [2.35, mats.fenceYellow],
+    [2.9, mats.blueRoof],
+  ].forEach(([bz, bMat]) => {
+    const bin = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.2, 0.17, 0.62, 8), d),
+      bMat as THREE.Material,
+    );
+    bin.position.set(-7.2, 0.71, bz as number);
+    canteenGroup.add(bin);
+  });
+
+  // Cute dining tables, benches, plates, cups & condiment trays
   [-4.6, 0, 4.6].forEach((tx) => {
     const table = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(3.0, 0.14, 1.25), d),
@@ -1077,6 +1402,32 @@ export function buildCampusScene(
       bench.position.set(tx, 0.68, 1.05 + bz);
       canteenGroup.add(bench);
     });
+
+    // Plates, cups & center condiment caddy on every table
+    [-0.95, 0.95].forEach((pxOff) => {
+      [-0.28, 0.28].forEach((pzOff) => {
+        const plate = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.16, 0.12, 0.04, 10), d),
+          ceramicPlateMat,
+        );
+        plate.position.set(tx + pxOff, 1.14, 1.05 + pzOff);
+        canteenGroup.add(plate);
+
+        const cup = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.05, 0.04, 0.11, 8), d),
+          glassCabinetMat,
+        );
+        cup.position.set(tx + pxOff + 0.22, 1.17, 1.05 + pzOff);
+        canteenGroup.add(cup);
+      });
+    });
+
+    const caddy = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.12, 0.12, 0.14, 8), d),
+      mats.carRed,
+    );
+    caddy.position.set(tx, 1.19, 1.05);
+    canteenGroup.add(caddy);
   });
 
   // Glowing hanging pendant lamps with shades inside canteen
@@ -1104,6 +1455,24 @@ export function buildCampusScene(
   canteenFascia.position.y = 3.82;
   canteenGroup.add(canteenFascia);
 
+  // Thai Canteen plaques facing both West campus road & Front south view
+  const canteenSignMat = mats.roomDoorSigns.canteen;
+  if (canteenSignMat) {
+    const signFront = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.6, 0.72, 0.1), d),
+      canteenSignMat,
+    );
+    signFront.position.set(0, 3.42, 4.38);
+    canteenGroup.add(signFront);
+
+    const signWest = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.1, 0.72, 2.6), d),
+      canteenSignMat,
+    );
+    signWest.position.set(-8.38, 3.42, 0);
+    canteenGroup.add(signWest);
+  }
+
   const canteenRoof = createHippedRoof(16.4, 8.4, 2.4, mats.blueRoof, mats.blueRoofDark, d);
   canteenRoof.position.y = 3.92;
   canteenGroup.add(canteenRoof);
@@ -1115,7 +1484,7 @@ export function buildCampusScene(
   // ============================================================================
   // 6. FRONT-LEFT ZONE: ป้อมยาม, เสาธงชาติ, สนามตะกร้อ, โรงน้ำ, ศาลา6เหลี่ยม
   // ============================================================================
-  // 6a. ป้อมยาม (Guardhouse with Canopy Overhang & Striped Barrier)
+  // 6a. ป้อมยาม (Guardhouse with Hollow Interior, Doorway, Desk & CCTV)
   const guardGroup = new THREE.Group();
   guardGroup.position.set(1.2, 0, 44);
 
@@ -1126,34 +1495,209 @@ export function buildCampusScene(
   guardBase.position.y = 0.175;
   guardGroup.add(guardBase);
 
-  const guardWall = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(3.2, 2.8, 3.2), d),
+  const gW = 3.2;
+  const gD = 3.2;
+  const gH = 2.8;
+  const gT = 0.16;
+  const gFloorY = 0.35;
+  const gFrontZ = gD / 2 - gT / 2;
+
+  const guardFloor = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(gW - 0.16, 0.05, gD - 0.16), d),
+    mats.wallWhite,
+  );
+  guardFloor.position.y = gFloorY + 0.025;
+  guardGroup.add(guardFloor);
+
+  // Back wall solid
+  const gBack = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(gW, gH, gT), d),
     mats.wallCream,
   );
-  guardWall.position.y = 1.75;
-  guardGroup.add(guardWall);
+  gBack.position.set(0, gFloorY + gH / 2, -gD / 2 + gT / 2);
+  guardGroup.add(gBack);
 
-  // Green-white school wraparound desk band & sun canopy
-  const guardBand = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(3.35, 0.35, 3.35), d),
+  // Side walls with viewing window panes
+  [-gW / 2 + gT / 2, gW / 2 - gT / 2].forEach((sx) => {
+    const gLow = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(gT, 1.05, gD), d),
+      mats.wallCream,
+    );
+    gLow.position.set(sx, gFloorY + 0.525, 0);
+    const gTop = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(gT, 0.65, gD), d),
+      mats.wallCream,
+    );
+    gTop.position.set(sx, gFloorY + gH - 0.325, 0);
+    const gWin = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.06, 1.1, gD - 0.85), d),
+      mats.windowMat,
+    );
+    gWin.position.set(sx, gFloorY + 1.6, 0);
+    guardGroup.add(gLow, gTop, gWin);
+    [-gD / 2 + 0.22, gD / 2 - 0.22].forEach((cz) => {
+      const post = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(gT + 0.04, gH, 0.44), d),
+        mats.wallCream,
+      );
+      post.position.set(sx, gFloorY + gH / 2, cz);
+      guardGroup.add(post);
+    });
+  });
+
+  // Front wall with open doorway cutout (w=1.0, h=2.05)
+  buildWallWithDoorways(
+    guardGroup,
+    gW,
+    gFloorY,
+    gFloorY + gH,
+    gFrontZ,
+    gT,
+    mats.wallCream,
+    [{ x: 0, w: 1.0, h: 2.05, baseY: gFloorY }],
+    d,
+  );
+
+  // Green school trim band on lower exterior (split around doorway)
+  [-1.08, 1.08].forEach((bx) => {
+    const bandF = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.16, 0.32, 0.24), d),
+      mats.fenceGreen,
+    );
+    bandF.position.set(bx, 1.32, gD / 2);
+    guardGroup.add(bandF);
+  });
+  const bandB = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(gW + 0.14, 0.32, 0.24), d),
     mats.fenceGreen,
   );
-  guardBand.position.y = 1.35;
-  guardGroup.add(guardBand);
+  bandB.position.set(0, 1.32, -gD / 2);
+  guardGroup.add(bandB);
+  [-gW / 2, gW / 2].forEach((bx) => {
+    const bandS = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.24, 0.32, gD + 0.14), d),
+      mats.fenceGreen,
+    );
+    bandS.position.set(bx, 1.32, 0);
+    guardGroup.add(bandS);
+  });
 
-  const guardWin = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(3.28, 1.05, 2.1), d),
+  // Hinged front door swinging outward
+  const gDoorFrameL = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.08, 2.08, 0.22), d),
+    mats.wallWhite,
+  );
+  gDoorFrameL.position.set(-0.54, gFloorY + 1.04, gFrontZ + 0.02);
+  const gDoorFrameR = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.08, 2.08, 0.22), d),
+    mats.wallWhite,
+  );
+  gDoorFrameR.position.set(0.54, gFloorY + 1.04, gFrontZ + 0.02);
+  const gDoorFrameT = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.16, 0.09, 0.22), d),
+    mats.wallWhite,
+  );
+  gDoorFrameT.position.set(0, gFloorY + 2.08, gFrontZ + 0.02);
+  guardGroup.add(gDoorFrameL, gDoorFrameR, gDoorFrameT);
+
+  const guardDoorPivot = new THREE.Group();
+  guardDoorPivot.position.set(-0.48, gFloorY + 1.01, gFrontZ + 0.06);
+  const gDoorLeaf = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.96, 1.98, 0.07), d),
+    mats.woodWarm,
+  );
+  gDoorLeaf.position.set(0.48, 0, 0);
+  const gDoorGlass = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.58, 0.65, 0.09), d),
     mats.windowMat,
   );
-  guardWin.position.y = 2.05;
-  guardGroup.add(guardWin);
-
-  const guardWin2 = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.1, 1.05, 3.28), d),
-    mats.windowMat,
+  gDoorGlass.position.set(0.48, 0.42, 0);
+  const gDoorKnob = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.045, 8, 6), d),
+    mats.thaiRoofGold,
   );
-  guardWin2.position.y = 2.05;
-  guardGroup.add(guardWin2);
+  gDoorKnob.position.set(0.84, -0.05, 0.06);
+  guardDoorPivot.add(gDoorLeaf, gDoorGlass, gDoorKnob);
+  guardGroup.add(guardDoorPivot);
+
+  if (mats.roomDoorSigns.guardhouse) {
+    const gSignBack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.36, 0.38, 0.06), d),
+      mats.wallWhite,
+    );
+    gSignBack.position.set(0, gFloorY + 2.42, gD / 2 + 0.09);
+    const gSign = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(1.28, 0.32), d),
+      mats.roomDoorSigns.guardhouse,
+    );
+    gSign.position.set(0, gFloorY + 2.42, gD / 2 + 0.13);
+    guardGroup.add(gSignBack, gSign);
+  }
+
+  // Guardhouse interior furniture: security desk, CCTV monitor, radio, chair, visitor logbook, warm ceiling lamp
+  const guardDarkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45 });
+  const guardScreenMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x0284c7,
+    emissiveIntensity: 0.9,
+    roughness: 0.25,
+  });
+  d.materials.push(guardDarkMat, guardScreenMat);
+
+  const gDesk = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.1, 0.72, 0.65), d),
+    mats.woodWarm,
+  );
+  gDesk.position.set(0, gFloorY + 0.36, -0.92);
+  const gMonitor = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.56, 0.36, 0.06), d),
+    guardDarkMat,
+  );
+  gMonitor.position.set(-0.42, gFloorY + 0.94, -0.98);
+  const gScreen = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(0.48, 0.28), d),
+    guardScreenMat,
+  );
+  gScreen.position.set(-0.42, gFloorY + 0.94, -0.94);
+  const gLogbook = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.32, 0.05, 0.24), d),
+    mats.wallWhite,
+  );
+  gLogbook.position.set(0.35, gFloorY + 0.75, -0.82);
+  const gChair = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.46, 0.54, 0.44), d),
+    guardDarkMat,
+  );
+  gChair.position.set(0.15, gFloorY + 0.27, -0.25);
+  const gWallBoard = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.15, 0.62, 0.05), d),
+    mats.fenceGreen,
+  );
+  gWallBoard.position.set(0, gFloorY + 1.65, -gD / 2 + 0.22);
+  const gCeilingLamp = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.95, 0.07, 0.24), d),
+    mats.sparkleLedYellow,
+  );
+  gCeilingLamp.position.set(0, gFloorY + gH - 0.14, 0);
+  guardGroup.add(gDesk, gMonitor, gScreen, gLogbook, gChair, gWallBoard, gCeilingLamp);
+
+  doorAnimators.guardhouse = {
+    pivots: [{ pivot: guardDoorPivot, closedAngle: 0, openAngle: -1.72 }],
+    currentOpen: 0,
+    targetOpen: 0,
+  };
+  pendingEntries.push({
+    id: 'guardhouse',
+    doorKey: 'guardhouse',
+    localGroup: guardGroup,
+    approach: new THREE.Vector3(-0.7, 0.06, 3.6),
+    doorFront: new THREE.Vector3(0, 0.06, 2.25),
+    inside: new THREE.Vector3(-0.42, gFloorY + 0.04, 0.62),
+    camOutside: new THREE.Vector3(0.95, 2.05, 5.1),
+    camDoor: new THREE.Vector3(0.12, 1.72, 2.2),
+    camInside: new THREE.Vector3(0.45, 1.72, 1.15),
+    camInsideLook: new THREE.Vector3(-0.1, 1.38, -0.92),
+  });
 
   const guardRoof = createHippedRoof(4.3, 4.3, 1.5, mats.blueRoof, mats.blueRoofDark, d);
   guardRoof.position.y = 3.15;
@@ -1332,8 +1876,8 @@ export function buildCampusScene(
   poleTop.position.y = 13.3;
   flagGroup.add(poleTop);
 
-  // Subdivided flag plane for smooth wave animation
-  const flagGeo = trackGeo(new THREE.PlaneGeometry(3.2, 2.0, 10, 4), d);
+  // Subdivided flag plane for smooth sunlit wave animation
+  const flagGeo = trackGeo(new THREE.PlaneGeometry(3.2, 2.0, 18, 8), d);
   flagGeo.translate(1.6, 0, 0);
   const flagMesh = new THREE.Mesh(flagGeo, mats.thaiFlagMat);
   flagMesh.position.set(0.1, 11.7, 0);
@@ -1457,11 +2001,15 @@ export function buildCampusScene(
     windowsCount: 2,
     addPointLight: false,
     style: 'water',
+    roomId: 'water_station',
+    doorAnimators,
+    pendingEntries,
   });
   rightSportsGroup.add(waterHouse);
 
   enableShadows(rightSportsGroup);
   registerClickable(rightSportsGroup, 'takraw_pavilion', clickables);
+  registerClickable(waterHouse, 'water_station', clickables);
   scene.add(rightSportsGroup);
 
   // ============================================================================
@@ -1477,6 +2025,8 @@ export function buildCampusScene(
     disposables: d,
     nightRefs,
     clickables,
+    doorAnimators,
+    pendingEntries,
   });
   scene.add(bldg1Built.group);
 
@@ -1547,6 +2097,8 @@ export function buildCampusScene(
     disposables: d,
     nightRefs,
     clickables,
+    doorAnimators,
+    pendingEntries,
   });
   scene.add(bldg2Built.group);
 
@@ -1738,11 +2290,13 @@ export function buildCampusScene(
     'storage',
     'compost',
   ];
+  const rowRoomIds = ['music_room', 'storage_1', 'storage_2', 'compost_shed'] as const;
+  const rowUnits: THREE.Group[] = [];
   [12, 4, -4, -12].forEach((rz, idx) => {
     const unit = buildSimpleBuilding({
       x: 0,
       z: rz,
-      width: 10.5,
+      width: 7.4,
       depth: 6.4,
       height: 3.15,
       wallMat: idx === 3 ? mats.wallMint : mats.wallCream,
@@ -1750,20 +2304,26 @@ export function buildCampusScene(
       mats,
       disposables: d,
       nightRefs,
-      windowsCount: 3,
+      windowsCount: 2,
       addPointLight: idx === 0,
-      rotateY: Math.PI / 2,
+      rotateY: -Math.PI / 2,
       style: rowStyles[idx],
+      roomId: rowRoomIds[idx],
+      doorAnimators,
+      pendingEntries,
     });
+    rowUnits.push(unit);
     fourRowGroup.add(unit);
   });
   enableShadows(fourRowGroup);
   registerClickable(fourRowGroup, 'music_storage_row', clickables);
+  rowUnits.forEach((unit, idx) => registerClickable(unit, rowRoomIds[idx], clickables));
   scene.add(fourRowGroup);
 
-  // โรงเพาะชำ (Greenhouse Nursery with Structural Ribs & Seedlings)
+  // โรงเพาะชำ (Hollow Glass Greenhouse Nursery with Doorway, Hinged Glass Door & Seedling Aisles)
   const nurseryGroup = new THREE.Group();
   nurseryGroup.position.set(36, 0, -24);
+  nurseryGroup.rotation.y = -Math.PI / 2; // Front entrance faces West (-X) toward road
 
   const nBase = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(10.8, 0.55, 6.0), d),
@@ -1772,46 +2332,158 @@ export function buildCampusScene(
   nBase.position.y = 0.275;
   nurseryGroup.add(nBase);
 
-  const nGlass = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(10.0, 2.5, 5.2), d),
+  const nW = 10.0;
+  const nD = 5.2;
+  const nH = 2.55;
+  const nFloorY = 0.55;
+  const nFrontZ = nD / 2 - 0.05;
+
+  // Back & side glass panels
+  const nBackGlass = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(nW, nH, 0.08), d),
     mats.greenhouseGlass,
   );
-  nGlass.position.y = 1.8;
-  nurseryGroup.add(nGlass);
+  nBackGlass.position.set(0, nFloorY + nH / 2, -nD / 2 + 0.04);
+  nurseryGroup.add(nBackGlass);
 
-  // Aluminum structural ribs
+  [-nW / 2 + 0.04, nW / 2 - 0.04].forEach((sx) => {
+    const sGlass = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, nH, nD), d),
+      mats.greenhouseGlass,
+    );
+    sGlass.position.set(sx, nFloorY + nH / 2, 0);
+    nurseryGroup.add(sGlass);
+  });
+
+  // Front glass wall with real open doorway cutout (w=1.2, h=2.1)
+  buildWallWithDoorways(
+    nurseryGroup,
+    nW,
+    nFloorY,
+    nFloorY + nH,
+    nFrontZ,
+    0.08,
+    mats.greenhouseGlass,
+    [{ x: 0, w: 1.2, h: 2.1, baseY: nFloorY }],
+    d,
+  );
+
+  // Aluminum structural ribs + door frame
   [-4.9, -1.6, 1.6, 4.9].forEach((rx) => {
     const ribL = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(0.14, 2.6, 0.14), d),
       mats.metalPole,
     );
-    ribL.position.set(rx, 1.8, 2.62);
+    ribL.position.set(rx, 1.85, 2.62);
     nurseryGroup.add(ribL);
 
     const ribR = ribL.clone();
     ribR.position.z = -2.62;
     nurseryGroup.add(ribR);
   });
+  [-0.64, 0.64].forEach((fx) => {
+    const jamb = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.1, 2.15, 0.16), d),
+      mats.metalPole,
+    );
+    jamb.position.set(fx, nFloorY + 1.075, nFrontZ + 0.02);
+    nurseryGroup.add(jamb);
+  });
+  const nLintel = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.38, 0.1, 0.16), d),
+    mats.metalPole,
+  );
+  nLintel.position.set(0, nFloorY + 2.12, nFrontZ + 0.02);
+  nurseryGroup.add(nLintel);
+
+  // Hinged glass greenhouse door swinging outward
+  const nDoorPivot = new THREE.Group();
+  nDoorPivot.position.set(-0.56, nFloorY + 1.02, nFrontZ + 0.06);
+  const nDoorFrame = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.12, 2.02, 0.06), d),
+    mats.greenhouseGlass,
+  );
+  nDoorFrame.position.set(0.56, 0, 0);
+  const nDoorBar = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.06, 0.28, 0.09), d),
+    mats.metalPole,
+  );
+  nDoorBar.position.set(0.98, -0.04, 0.04);
+  nDoorPivot.add(nDoorFrame, nDoorBar);
+  nurseryGroup.add(nDoorPivot);
+
+  if (mats.roomDoorSigns.nursery) {
+    const nSignBack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.56, 0.42, 0.06), d),
+      mats.wallWhite,
+    );
+    nSignBack.position.set(0, nFloorY + 2.42, nFrontZ + 0.12);
+    const nSign = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(1.48, 0.36), d),
+      mats.roomDoorSigns.nursery,
+    );
+    nSign.position.set(0, nFloorY + 2.42, nFrontZ + 0.16);
+    nurseryGroup.add(nSignBack, nSign);
+  }
 
   const nRoof = createGableRoof(10.2, 5.4, 1.6, mats.greenhouseGlass, mats.metalPole, d);
-  nRoof.position.y = 3.05;
+  nRoof.position.y = 3.1;
   nurseryGroup.add(nRoof);
 
-  // Plant beds & cute green seedling rows inside
-  [-2.6, 2.6].forEach((px) => {
+  // Plant beds separated by wide central walkway + potted seedlings + green watering cans + tool shelf
+  [-2.85, 2.85].forEach((px) => {
     const bed = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(3.8, 0.6, 3.4), d),
+      trackGeo(new THREE.BoxGeometry(3.4, 0.62, 3.2), d),
       mats.woodWarm,
     );
-    bed.position.set(px, 0.85, 0);
+    bed.position.set(px, nFloorY + 0.31, -0.2);
     nurseryGroup.add(bed);
 
     const plants = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(3.4, 0.35, 3.0), d),
+      trackGeo(new THREE.BoxGeometry(3.0, 0.34, 2.8), d),
       mats.grassLawn,
     );
-    plants.position.set(px, 1.25, 0);
+    plants.position.set(px, nFloorY + 0.72, -0.2);
     nurseryGroup.add(plants);
+
+    [-0.9, 0, 0.9].forEach((sx) => {
+      const sprout = new THREE.Mesh(
+        trackGeo(new THREE.IcosahedronGeometry(0.24, 1), d),
+        mats.fenceGreen,
+      );
+      sprout.position.set(px + sx, nFloorY + 1.0, -0.2);
+      nurseryGroup.add(sprout);
+    });
+  });
+
+  const nCan = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 0.32, 8), d),
+    mats.fenceGreen,
+  );
+  nCan.position.set(-0.55, nFloorY + 0.16, -1.75);
+  const nShelf = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.75, 0.85, 0.48), d),
+    mats.woodDark,
+  );
+  nShelf.position.set(0, nFloorY + 0.425, -2.18);
+  nurseryGroup.add(nCan, nShelf);
+
+  doorAnimators.nursery = {
+    pivots: [{ pivot: nDoorPivot, closedAngle: 0, openAngle: -1.72 }],
+    currentOpen: 0,
+    targetOpen: 0,
+  };
+  pendingEntries.push({
+    id: 'nursery',
+    doorKey: 'nursery',
+    localGroup: nurseryGroup,
+    approach: new THREE.Vector3(-0.7, 0.06, 4.9),
+    doorFront: new THREE.Vector3(0, 0.06, 3.25),
+    inside: new THREE.Vector3(-0.35, nFloorY + 0.02, 0.35),
+    camOutside: new THREE.Vector3(1.15, 2.2, 6.2),
+    camDoor: new THREE.Vector3(0.15, 1.9, 3.15),
+    camInside: new THREE.Vector3(0.25, 1.85, 1.75),
+    camInsideLook: new THREE.Vector3(0, 1.25, -1.5),
   });
 
   enableShadows(nurseryGroup);
@@ -1819,15 +2491,21 @@ export function buildCampusScene(
   scene.add(nurseryGroup);
 
   // ห้องน้ำหญิง (สีชมพู + กระจกหน้าห้องน้ำ) & ห้องน้ำชาย (สีฟ้า) + ป้าย + ทางเดินเข้าสั้นๆ
-  const restroomGroup = buildSplitRestrooms(mats, nightRefs, d);
+  const restroomGroup = buildSplitRestrooms(
+    mats,
+    nightRefs,
+    d,
+    clickables,
+    doorAnimators,
+    pendingEntries,
+  );
   enableShadows(restroomGroup);
-  registerClickable(restroomGroup, 'restrooms', clickables);
   scene.add(restroomGroup);
 
   // ============================================================================
   // 9. LEFT & BACK ZONE: ยิม, สนามฟุตบอล, คหกรรม, โรงฝึกงานช่าง
   // ============================================================================
-  // 9a. ยิม (Grand Gymnasium with Clerestory Monitor Roof & Portico)
+  // 9a. ยิม (Grand Gymnasium with Openable Panoramic Glass, Hardwood Court & Full Sports Gear)
   const gymGroup = new THREE.Group();
   gymGroup.position.set(-28, 0, 3);
 
@@ -1838,14 +2516,120 @@ export function buildCampusScene(
   gymPlinth.position.y = 0.275;
   gymGroup.add(gymPlinth);
 
-  const gymBody = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(10.8, 5.4, 15.6), d),
+  const gymGlassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe0f2fe,
+    roughness: 0.08,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
+  });
+  const courtWoodMat = new THREE.MeshStandardMaterial({
+    color: 0xd99b52,
+    roughness: 0.34,
+    metalness: 0.05,
+  });
+  const courtPaintMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.5 });
+  const pingPongBlueMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.45 });
+  const gymMatRed = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.7 });
+  const gymMatBlue = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.7 });
+  const hoopOrangeMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.45 });
+  d.materials.push(
+    gymGlassMat,
+    courtWoodMat,
+    courtPaintMat,
+    pingPongBlueMat,
+    gymMatRed,
+    gymMatBlue,
+    hoopOrangeMat,
+  );
+
+  // Polished hardwood indoor court floor + white court markings
+  const gymFloor = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(10.4, 0.06, 15.2), d),
+    courtWoodMat,
+  );
+  gymFloor.position.set(0, 0.56, 0);
+  gymGroup.add(gymFloor);
+
+  const courtBorder = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(8.6, 0.02, 13.0), d),
+    courtPaintMat,
+  );
+  courtBorder.position.set(0, 0.59, 0);
+  const courtInner = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(8.35, 0.025, 12.75), d),
+    courtWoodMat,
+  );
+  courtInner.position.set(0, 0.592, 0);
+  const midLine = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(8.4, 0.03, 0.14), d),
+    courtPaintMat,
+  );
+  midLine.position.set(0, 0.595, 0);
+  gymGroup.add(courtBorder, courtInner, midLine);
+
+  // Hollow perimeter walls (back wall + wide panoramic clear-glass lower-sill side walls + front portico)
+  const gymBackWall = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(10.8, 5.4, 0.24), d),
     mats.wallCream,
   );
-  gymBody.position.y = 3.25;
-  gymGroup.add(gymBody);
+  gymBackWall.position.set(0, 3.25, -7.68);
+  gymGroup.add(gymBackWall);
 
-  // Structural side pilasters & school-colored trim stripe
+  [-5.28, 5.28].forEach((wx) => {
+    const lowWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.24, 1.05, 15.6), d),
+      mats.wallCream,
+    );
+    lowWall.position.set(wx, 1.08, 0);
+    const topWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.24, 1.25, 15.6), d),
+      mats.wallCream,
+    );
+    topWall.position.set(wx, 5.32, 0);
+    const sideGlass = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.06, 3.1, 14.4), d),
+      gymGlassMat,
+    );
+    sideGlass.position.set(wx, 3.15, 0);
+    gymGroup.add(lowWall, topWall, sideGlass);
+
+    [-7.55, -5.8, -2.0, 2.0, 5.8, 7.55].forEach((pz) => {
+      const pilaster = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.36, 5.4, 0.48), d),
+        mats.wallWhite,
+      );
+      pilaster.position.set(wx, 3.25, pz);
+      gymGroup.add(pilaster);
+    });
+    [-4.0, 0, 4.0].forEach((wz) => {
+      const hood = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.46, 0.14, 3.2), d),
+        mats.blueRoofDark,
+      );
+      hood.position.set(wx + (wx < 0 ? -0.18 : 0.18), 4.78, wz);
+      gymGroup.add(hood);
+    });
+  });
+
+  // Front wall piers + panoramic clear glass flanking wide open double doors
+  [-3.8, 3.8].forEach((fx) => {
+    const frontPier = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(3.2, 5.4, 0.24), d),
+      mats.wallCream,
+    );
+    frontPier.position.set(fx, 3.25, 7.68);
+    gymGroup.add(frontPier);
+  });
+  const frontTopLintel = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(10.8, 2.2, 0.24), d),
+    mats.wallCream,
+  );
+  frontTopLintel.position.set(0, 4.85, 7.68);
+  gymGroup.add(frontTopLintel);
+
+  // Structural school-colored trim stripe
   const gymStripe = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(11.0, 0.35, 15.8), d),
     mats.fenceGreen,
@@ -1853,46 +2637,219 @@ export function buildCampusScene(
   gymStripe.position.y = 5.65;
   gymGroup.add(gymStripe);
 
-  [-5.45, 5.45].forEach((wx) => {
-    [-5.8, -2.0, 2.0, 5.8].forEach((pz) => {
-      const pilaster = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.32, 5.4, 0.45), d),
-        mats.wallWhite,
-      );
-      pilaster.position.set(wx, 3.25, pz);
-      gymGroup.add(pilaster);
-    });
-    [-4.0, 0, 4.0].forEach((wz) => {
-      const win = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.16, 1.5, 2.8), d),
-        mats.windowMat,
-      );
-      win.position.set(wx, 4.35, wz);
-      gymGroup.add(win);
-
-      const hood = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.42, 0.14, 3.0), d),
-        mats.blueRoofDark,
-      );
-      hood.position.set(wx + (wx < 0 ? -0.15 : 0.15), 5.15, wz);
-      gymGroup.add(hood);
-    });
+  // --------------------------------------------------------------------------
+  // INSIDE GYM SPORTS EQUIPMENT (Hoops, Volleyball Net, Ping-Pong, Mats, Bleachers, Ball Cage)
+  // --------------------------------------------------------------------------
+  // 2 Basketball Hoops at North & South court ends
+  [-5.95, 5.95].forEach((hz) => {
+    const dir = hz < 0 ? 1 : -1;
+    const pole = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.1, 0.12, 3.4, 10), d),
+      mats.blueRoofDark,
+    );
+    pole.position.set(0, 2.25, hz);
+    const arm = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.12, 0.12, 0.72), d),
+      mats.blueRoofDark,
+    );
+    arm.position.set(0, 3.72, hz + dir * 0.36);
+    const board = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.65, 1.05, 0.08), d),
+      mats.wallWhite,
+    );
+    board.position.set(0, 3.82, hz + dir * 0.72);
+    const rim = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(0.26, 0.035, 8, 16), d),
+      hoopOrangeMat,
+    );
+    rim.rotation.x = Math.PI / 2;
+    rim.position.set(0, 3.48, hz + dir * 1.0);
+    const hoopNet = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.24, 0.15, 0.34, 10, 1, true), d),
+      mats.netWhite,
+    );
+    hoopNet.position.set(0, 3.3, hz + dir * 1.0);
+    gymGroup.add(pole, arm, board, rim, hoopNet);
   });
 
-  // Grand entrance portico & steps
-  const gymSteps = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(5.6, 0.4, 1.6), d),
+  // Center Volleyball / Badminton Net & posts
+  [-3.85, 3.85].forEach((px) => {
+    const netPost = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.05, 0.05, 2.15, 8), d),
+      mats.metalPole,
+    );
+    netPost.position.set(px, 1.65, 0);
+    gymGroup.add(netPost);
+  });
+  const vNet = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(7.6, 0.88, 0.05), d),
+    mats.netWhite,
+  );
+  vNet.position.set(0, 2.15, 0);
+  const vNetTape = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(7.65, 0.08, 0.07), d),
     mats.wallWhite,
   );
-  gymSteps.position.set(0, 0.2, 8.6);
+  vNetTape.position.set(0, 2.6, 0);
+  gymGroup.add(vNet, vNetTape);
+
+  // Table Tennis / Ping-Pong Table on East court apron
+  const ppTop = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.52, 0.08, 2.74), d),
+    pingPongBlueMat,
+  );
+  ppTop.position.set(3.45, 1.32, 3.2);
+  const ppNet = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.56, 0.16, 0.04), d),
+    mats.wallWhite,
+  );
+  ppNet.position.set(3.45, 1.44, 3.2);
+  const ppLegs = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.1, 0.72, 2.0), d),
+    mats.metalPole,
+  );
+  ppLegs.position.set(3.45, 0.92, 3.2);
+  gymGroup.add(ppTop, ppNet, ppLegs);
+
+  // Gymnastics Vaulting Box + Blue/Red Crash Mats
+  const crashMat1 = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.1, 0.18, 1.35), d),
+    gymMatBlue,
+  );
+  crashMat1.position.set(3.35, 0.66, -3.6);
+  const crashMat2 = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.6, 0.16, 1.15), d),
+    gymMatRed,
+  );
+  crashMat2.position.set(3.35, 0.65, -5.2);
+  const vaultBox = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.65, 0.78, 1.15), d),
+    mats.woodWarm,
+  );
+  vaultBox.position.set(1.65, 0.96, -3.6);
+  gymGroup.add(crashMat1, crashMat2, vaultBox);
+
+  // 3-Tier Spectator Bleachers along West Wall
+  [0, 1, 2].forEach((tier) => {
+    const bleacher = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.7, 0.42 + tier * 0.4, 8.6), d),
+      tier % 2 === 0 ? mats.blueRoof : mats.woodWarm,
+    );
+    bleacher.position.set(-4.55 + tier * 0.68, 0.78 + tier * 0.2, -0.4);
+    gymGroup.add(bleacher);
+  });
+
+  // Indoor Rolling Sports Ball Storage Cage + Scattered Basketballs & Soccer Balls
+  const ballCage = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.95, 1.05, 0.95), d),
+    mats.metalPole,
+  );
+  ballCage.position.set(-3.4, 1.1, 5.2);
+  gymGroup.add(ballCage);
+  [
+    [-0.9, 0.76, 2.2, hoopOrangeMat],
+    [1.1, 0.76, -2.4, hoopOrangeMat],
+    [0.4, 0.74, 4.4, mats.wallWhite],
+    [-3.4, 1.72, 5.2, hoopOrangeMat],
+    [-3.2, 1.72, 5.4, mats.carYellow],
+  ].forEach(([bx, by, bz, bMat]) => {
+    const ball = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.18, 12, 10), d),
+      bMat as THREE.Material,
+    );
+    ball.position.set(bx as number, by as number, bz as number);
+    gymGroup.add(ball);
+  });
+
+  // Bright warm ceiling lamp panels inside Gym
+  [-3.8, 0, 3.8].forEach((lz) => {
+    const lamp = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.6, 0.1, 0.45), d),
+      mats.lampBulbMat,
+    );
+    lamp.position.set(0, 5.75, lz);
+    gymGroup.add(lamp);
+  });
+  addNightPointLight(gymGroup, 0, 4.8, 0, 0xfff3c4, 18, 22, nightRefs);
+
+  // Grand entrance portico & wide open double doors + outdoor sports equipment rack
+  const gymSteps = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(5.8, 0.4, 1.8), d),
+    mats.wallWhite,
+  );
+  gymSteps.position.set(0, 0.2, 8.7);
   gymGroup.add(gymSteps);
 
-  const gymDoor = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(4.4, 3.0, 0.25), d),
-    mats.blueRoofDark,
+  // Double entrance doors (start closed, swing outward cleanly when entered)
+  const gymDoorPivots: DoorPivotSpec[] = [];
+  [-2.05, 2.05].forEach((dx) => {
+    const leafPivot = new THREE.Group();
+    leafPivot.position.set(dx, 2.05, 7.72);
+    const leaf = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.95, 2.95, 0.12), d),
+      mats.blueRoofDark,
+    );
+    leaf.position.set(dx < 0 ? 0.97 : -0.97, 0, 0);
+    const handle = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.32, 0.1), d),
+      mats.thaiRoofGold,
+    );
+    handle.position.set(dx < 0 ? 1.72 : -1.72, -0.15, 0.08);
+    leafPivot.add(leaf, handle);
+    gymGroup.add(leafPivot);
+    gymDoorPivots.push({
+      pivot: leafPivot,
+      closedAngle: 0,
+      openAngle: dx < 0 ? -1.72 : 1.72,
+    });
+  });
+  doorAnimators.gym = {
+    pivots: gymDoorPivots,
+    currentOpen: 0,
+    targetOpen: 0,
+  };
+  pendingEntries.push({
+    id: 'gym',
+    doorKey: 'gym',
+    localGroup: gymGroup,
+    approach: new THREE.Vector3(-0.85, 0.06, 11.4),
+    doorFront: new THREE.Vector3(0, 0.42, 8.75),
+    inside: new THREE.Vector3(-0.85, 0.62, 3.6),
+    camOutside: new THREE.Vector3(2.2, 3.1, 13.8),
+    camDoor: new THREE.Vector3(0.25, 2.45, 8.8),
+    camInside: new THREE.Vector3(0.65, 2.7, 5.95),
+    camInsideLook: new THREE.Vector3(0, 1.9, -2.5),
+  });
+
+  // Outdoor Sports Gear Rack beside Portico Steps (visible immediately from front!)
+  const rackFrame = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.85, 1.25, 0.56), d),
+    mats.metalPole,
   );
-  gymDoor.position.set(0, 2.05, 7.82);
-  gymGroup.add(gymDoor);
+  rackFrame.position.set(3.85, 1.15, 8.35);
+  gymGroup.add(rackFrame);
+  [
+    [3.35, 1.86, 8.35, hoopOrangeMat],
+    [3.85, 1.86, 8.35, mats.wallWhite],
+    [4.35, 1.86, 8.35, mats.carYellow],
+    [3.55, 1.28, 8.35, mats.carRed],
+    [4.15, 1.28, 8.35, mats.blueRoof],
+  ].forEach(([bx, by, bz, bMat]) => {
+    const ball = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.18, 12, 10), d),
+      bMat as THREE.Material,
+    );
+    ball.position.set(bx as number, by as number, bz as number);
+    gymGroup.add(ball);
+  });
+  [-4.4, -3.7].forEach((cx) => {
+    const cone = new THREE.Mesh(
+      trackGeo(new THREE.ConeGeometry(0.18, 0.5, 10), d),
+      hoopOrangeMat,
+    );
+    cone.position.set(cx, 0.8, 8.55);
+    gymGroup.add(cone);
+  });
 
   const gymCanopy = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(5.8, 0.28, 2.2), d),
@@ -1900,6 +2857,15 @@ export function buildCampusScene(
   );
   gymCanopy.position.set(0, 3.7, 8.6);
   gymGroup.add(gymCanopy);
+
+  if (mats.roomDoorSigns.gym) {
+    const gymSign = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(3.1, 0.82, 0.1), d),
+      mats.roomDoorSigns.gym,
+    );
+    gymSign.position.set(0, 4.35, 9.65);
+    gymGroup.add(gymSign);
+  }
 
   // Main blue hipped roof + elevated clerestory monitor roof
   const gymRoof = createHippedRoof(11.8, 16.4, 2.4, mats.blueRoof, mats.blueRoofDark, d);
@@ -1961,6 +2927,9 @@ export function buildCampusScene(
     windowsCount: 4,
     addPointLight: false,
     style: 'home_ec',
+    roomId: 'home_ec',
+    doorAnimators,
+    pendingEntries,
   });
   const workshop = buildSimpleBuilding({
     x: -15.5,
@@ -1976,10 +2945,15 @@ export function buildCampusScene(
     windowsCount: 4,
     addPointLight: true,
     style: 'workshop',
+    roomId: 'workshop',
+    doorAnimators,
+    pendingEntries,
   });
   backGroup.add(homeEc, workshop);
   enableShadows(backGroup);
   registerClickable(backGroup, 'home_ec_workshop', clickables);
+  registerClickable(homeEc, 'home_ec', clickables);
+  registerClickable(workshop, 'workshop', clickables);
   scene.add(backGroup);
 
   // ============================================================================
@@ -1988,9 +2962,10 @@ export function buildCampusScene(
   buildSurroundingCommunityAndOppositeSchool(scene, mats, nightRefs, clickables, d);
 
   // ============================================================================
-  // 11. INSTANCED SMOOTH TREES, BUSHES, STREETLIGHTS & CLOUDS
+  // 11. INSTANCED SMOOTH TREES, BUSHES, SEATING AREAS, STREETLIGHTS & CLOUDS
   // ============================================================================
   buildInstancedFoliage(scene, mats, d);
+  buildCampusSeatingAreas(scene, mats, d);
   buildStreetlights(scene, mats, nightRefs, d);
   const cloudsGroup = buildLowPolyClouds(scene, d);
 
@@ -2018,6 +2993,25 @@ export function buildCampusScene(
     d,
   );
   const flagAssemblyGroup = buildFlagAssembly(scene, mats, d);
+  const guideStudent = createGuideStudent(scene, mats, d);
+
+  // Convert all local room entry waypoints to world coordinates cleanly
+  scene.updateMatrixWorld(true);
+  const toTuple = (v: THREE.Vector3): [number, number, number] => [v.x, v.y, v.z];
+  const roomEntries: Record<string, RoomEntryWaypoints> = {};
+  for (const pe of pendingEntries) {
+    roomEntries[pe.id] = {
+      id: pe.id,
+      doorKey: pe.doorKey,
+      approachPos: toTuple(pe.localGroup.localToWorld(pe.approach.clone())),
+      doorFrontPos: toTuple(pe.localGroup.localToWorld(pe.doorFront.clone())),
+      insidePos: toTuple(pe.localGroup.localToWorld(pe.inside.clone())),
+      camOutsidePos: toTuple(pe.localGroup.localToWorld(pe.camOutside.clone())),
+      camDoorPos: toTuple(pe.localGroup.localToWorld(pe.camDoor.clone())),
+      camInsidePos: toTuple(pe.localGroup.localToWorld(pe.camInside.clone())),
+      camInsideLook: toTuple(pe.localGroup.localToWorld(pe.camInsideLook.clone())),
+    };
+  }
 
   return {
     clickables,
@@ -2033,6 +3027,9 @@ export function buildCampusScene(
     yumVendorsGroup,
     yumVendors,
     flagAssemblyGroup,
+    doorAnimators,
+    roomEntries,
+    guideStudent,
   };
 }
 
@@ -2282,12 +3279,25 @@ function buildBuilding1WithRooms(opts: {
   disposables: NightLightRefs['disposables'];
   nightRefs: NightLightRefs;
   clickables: THREE.Object3D[];
+  doorAnimators: Record<string, DoorAnimator>;
+  pendingEntries: PendingRoomEntry[];
 }): {
   group: THREE.Group;
   peopleGroups: THREE.Group[];
   cutaway: BuildSceneResult['b1Cutaway'];
 } {
-  const { x, z, width, depth, mats, disposables: d, nightRefs, clickables } = opts;
+  const {
+    x,
+    z,
+    width,
+    depth,
+    mats,
+    disposables: d,
+    nightRefs,
+    clickables,
+    doorAnimators,
+    pendingEntries,
+  } = opts;
   const g = new THREE.Group();
   g.position.set(x, 0, z);
 
@@ -2329,6 +3339,17 @@ function buildBuilding1WithRooms(opts: {
   const hairDarkMat = makeMat({ color: 0x1e1b18, roughness: 0.85 });
   const studentNavyMat = makeMat({ color: 0x1e3a8a, roughness: 0.78 });
   const teacherSkyMat = makeMat({ color: 0x93c5fd, roughness: 0.72 });
+  const accentYellowMat = makeMat({ color: 0xfacc15, roughness: 0.55 });
+  const accentPurpleMat = makeMat({ color: 0xa855f7, roughness: 0.62 });
+  const accentRedMat = makeMat({ color: 0xef4444, roughness: 0.6 });
+  const accentCyanMat = makeMat({
+    color: 0x22d3ee,
+    emissive: 0x06b6d4,
+    emissiveIntensity: 0.9,
+    roughness: 0.25,
+  });
+  const plantLeafMat = makeMat({ color: 0x16a34a, roughness: 0.78 });
+  const potCeramicMat = makeMat({ color: 0xd97706, roughness: 0.65 });
   const hitboxMat = new THREE.MeshBasicMaterial({
     transparent: true,
     opacity: 0,
@@ -2763,7 +3784,7 @@ function buildBuilding1WithRooms(opts: {
   // Register outer shell as 'building_1' first (rooms below override their own children!)
   registerClickable(g, 'building_1', clickables);
 
-  // Helper: Modern Room Entrance Door + Golden Handle + Thai Door Plaque
+  // Helper: Hollow 3-Piece Frame + Hinged Outward-Swinging Door + Golden Handle + Thai Door Plaque
   const addRoomDoorAndSign = (
     parent: THREE.Group,
     roomId: string,
@@ -2776,33 +3797,55 @@ function buildBuilding1WithRooms(opts: {
     const dw = compact ? 0.84 : 1.04;
     const dh = 2.08;
 
-    const frame = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw + 0.14, dh + 0.08, 0.24), d),
+    // 3-piece hollow door frame (left jamb, right jamb, top lintel)
+    const jambL = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, dh + 0.04, 0.24), d),
       mats.wallWhite,
     );
-    frame.position.set(doorX, floorBaseY + dh / 2, doorZ + 0.03);
-    dg.add(frame);
+    jambL.position.set(doorX - dw / 2 - 0.04, floorBaseY + dh / 2, doorZ + 0.02);
+    const jambR = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, dh + 0.04, 0.24), d),
+      mats.wallWhite,
+    );
+    jambR.position.set(doorX + dw / 2 + 0.04, floorBaseY + dh / 2, doorZ + 0.02);
+    const lintel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(dw + 0.16, 0.09, 0.24), d),
+      mats.wallWhite,
+    );
+    lintel.position.set(doorX, floorBaseY + dh + 0.02, doorZ + 0.02);
+    dg.add(jambL, jambR, lintel);
+
+    // Hinged pivot at left jamb, swinging outward onto corridor/balcony (openAngle = -1.72 rad)
+    const doorPivot = new THREE.Group();
+    doorPivot.position.set(doorX - dw / 2, floorBaseY + dh / 2 - 0.02, doorZ + 0.08);
 
     const doorPanel = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw, dh - 0.06, 0.26), d),
+      trackGeo(new THREE.BoxGeometry(dw, dh - 0.06, 0.07), d),
       mats.woodWarm,
     );
-    doorPanel.position.set(doorX, floorBaseY + dh / 2 - 0.02, doorZ + 0.04);
-    dg.add(doorPanel);
+    doorPanel.position.set(dw / 2, 0, 0);
+    doorPivot.add(doorPanel);
 
     const doorGlass = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw * 0.62, 0.72, 0.28), d),
+      trackGeo(new THREE.BoxGeometry(dw * 0.62, 0.72, 0.09), d),
       mats.windowMat,
     );
-    doorGlass.position.set(doorX, floorBaseY + dh - 0.52, doorZ + 0.04);
-    dg.add(doorGlass);
+    doorGlass.position.set(dw / 2, dh / 2 - 0.52, 0);
+    doorPivot.add(doorGlass);
 
     const handle = new THREE.Mesh(
       trackGeo(new THREE.SphereGeometry(0.055, 10, 8), d),
       mats.thaiRoofGold,
     );
-    handle.position.set(doorX + dw * 0.34, floorBaseY + 0.98, doorZ + 0.19);
-    dg.add(handle);
+    handle.position.set(dw * 0.84, -0.06, 0.065);
+    doorPivot.add(handle);
+    dg.add(doorPivot);
+
+    doorAnimators[roomId] = {
+      pivots: [{ pivot: doorPivot, closedAngle: 0, openAngle: -1.72 }],
+      currentOpen: 0,
+      targetOpen: 0,
+    };
 
     const signMat = mats.roomDoorSigns[roomId];
     if (signMat) {
@@ -2876,7 +3919,7 @@ function buildBuilding1WithRooms(opts: {
   banburiGroup.add(f1BanburiFloor);
   addSparklingYellowLight(banburiGroup, -3.9, 0.6, 3.6);
 
-  // Green-white academic accent back panel & document shelves
+  // Green-white academic accent back panel + academic bulletin board with pinned schedules
   const banburiPanel = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(4.4, 1.5, 0.1), d),
     mats.fenceGreen,
@@ -2884,16 +3927,59 @@ function buildBuilding1WithRooms(opts: {
   banburiPanel.position.set(-3.9, 2.05, backWallZ + 0.16);
   banburiGroup.add(banburiPanel);
 
-  [-6.2, -1.6].forEach((cx) => {
-    const cabinet = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.1, 2.1, 0.52), d),
-      mats.woodWarm,
+  [-4.9, -3.9, -2.9].forEach((nx, nIdx) => {
+    const notice = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.76, 0.92, 0.04), d),
+      nIdx === 1 ? accentYellowMat : mats.wallWhite,
     );
-    cabinet.position.set(cx, 1.65, backWallZ + 0.42);
-    banburiGroup.add(cabinet);
+    notice.position.set(nx, 2.05, backWallZ + 0.22);
+    banburiGroup.add(notice);
   });
 
-  // Academic service reception counter + 2 work desks + computers
+  // Document cabinets packed with colorful academic binder folders
+  const binderMats = [accentRedMat, chairBlueMat, accentYellowMat, mats.fenceGreen, accentPurpleMat];
+  [-6.45, -1.35].forEach((cx) => {
+    const cabinet = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.15, 2.15, 0.52), d),
+      mats.woodWarm,
+    );
+    cabinet.position.set(cx, 1.68, backWallZ + 0.42);
+    banburiGroup.add(cabinet);
+
+    [1.18, 1.68, 2.18].forEach((sy, sIdx) => {
+      for (let b = -2; b <= 2; b++) {
+        const binder = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.14, 0.34, 0.32), d),
+          binderMats[(sIdx + b + 5) % binderMats.length],
+        );
+        binder.position.set(cx + b * 0.18, sy, backWallZ + 0.52);
+        banburiGroup.add(binder);
+      }
+    });
+  });
+
+  // Side bookcase & standing water dispenser on West wall
+  const sideBookcase = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.45, 1.85, 1.65), d),
+    mats.woodDark,
+  );
+  sideBookcase.position.set(-7.35, 1.54, -0.35);
+  banburiGroup.add(sideBookcase);
+
+  const dispenser = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.42, 1.15, 0.42), d),
+    mats.wallWhite,
+  );
+  dispenser.position.set(-7.3, 1.18, 1.15);
+  banburiGroup.add(dispenser);
+  const waterJug = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.16, 0.16, 0.42, 12), d),
+    accentCyanMat,
+  );
+  waterJug.position.set(-7.3, 1.96, 1.15);
+  banburiGroup.add(waterJug);
+
+  // Academic service reception counter + Banburi flower vase + document tray
   const counter = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(3.4, 0.98, 0.65), d),
     mats.wallWhite,
@@ -2908,14 +3994,64 @@ function buildBuilding1WithRooms(opts: {
   counterTrim.position.set(-3.9, 0.75, 0.85);
   banburiGroup.add(counterTrim);
 
-  [-5.2, -2.6].forEach((dx) => {
+  // ดอกบานบุรี (Yellow & purple Banburi blossom vase centerpiece on counter)
+  const banburiVase = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.11, 0.08, 0.24, 12), d),
+    potCeramicMat,
+  );
+  banburiVase.position.set(-5.15, 1.7, 0.85);
+  banburiGroup.add(banburiVase);
+  [-0.08, 0, 0.08].forEach((fx, fIdx) => {
+    const blossom = new THREE.Mesh(
+      trackGeo(new THREE.IcosahedronGeometry(0.11, 1), d),
+      fIdx === 1 ? accentYellowMat : accentPurpleMat,
+    );
+    blossom.position.set(-5.15 + fx, 1.9 + (fIdx === 1 ? 0.06 : 0), 0.85 + (fIdx - 1) * 0.05);
+    banburiGroup.add(blossom);
+  });
+
+  // Multifunction Photocopier / Printer machine on right side
+  const copier = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.85, 1.05, 0.68), d),
+    mats.wallWhite,
+  );
+  copier.position.set(-0.75, 1.14, 0.65);
+  banburiGroup.add(copier);
+  const copierPanel = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.42, 0.08, 0.16), d),
+    serverDarkMat,
+  );
+  copierPanel.position.set(-0.75, 1.7, 0.85);
+  banburiGroup.add(copierPanel);
+
+  // 3 Visitor Waiting Chairs shifted right to keep the entrance doorway aisle completely clear
+  [-4.45, -3.75, -3.05].forEach((wx) => {
+    const vChair = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.46, 0.48, 0.44), d),
+      chairBlueMat,
+    );
+    vChair.position.set(wx, 0.86, 1.48);
+    banburiGroup.add(vChair);
+  });
+
+  // 2 Work Desks with PCs, document stacks, and academic staff (08:30-16:00)
+  const banburiPeople = new THREE.Group();
+  [-5.1, -2.5].forEach((dx) => {
     const desk = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.45, 0.72, 0.78), d),
+      trackGeo(new THREE.BoxGeometry(1.5, 0.72, 0.78), d),
       mats.woodWarm,
     );
     desk.position.set(dx, 0.96, -0.95);
     banburiGroup.add(desk);
     addDesktopPC(banburiGroup, dx, 1.32, -0.95, 0);
+
+    // Stacked paper files on desk
+    const docStack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.28, 0.14, 0.34), d),
+      mats.wallWhite,
+    );
+    docStack.position.set(dx - 0.5, 1.39, -0.92);
+    banburiGroup.add(docStack);
 
     const chair = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(0.45, 0.55, 0.45), d),
@@ -2923,7 +4059,11 @@ function buildBuilding1WithRooms(opts: {
     );
     chair.position.set(dx, 0.88, -1.55);
     banburiGroup.add(chair);
+
+    addPerson(banburiPeople, dx, 0.62, -1.5, 0, true, true);
   });
+  peopleGroups.push(banburiPeople);
+  banburiGroup.add(banburiPeople);
 
   // Invisible click hitbox for ห้องบานบุรี
   const banburiHit = new THREE.Mesh(
@@ -2946,69 +4086,177 @@ function buildBuilding1WithRooms(opts: {
   addSparklingYellowLight(directorGroup, 3.9, 0.6, 3.6);
 
   const dirRug = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(3.4, 0.04, 2.5), d),
+    trackGeo(new THREE.BoxGeometry(3.8, 0.04, 2.8), d),
     rugEmeraldMat,
   );
-  dirRug.position.set(4.3, 0.64, -0.45);
+  dirRug.position.set(4.1, 0.64, -0.35);
   directorGroup.add(dirRug);
 
-  // Executive wooden desk + leather chair + computer
+  // Executive wooden desk + leather chair + PC + lamp + nameplate + document stack + seated Principal
   const execDesk = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.3, 0.78, 1.05), d),
+    trackGeo(new THREE.BoxGeometry(2.4, 0.78, 1.05), d),
     mats.woodDark,
   );
   execDesk.position.set(4.6, 1.0, -0.85);
   directorGroup.add(execDesk);
-  addDesktopPC(directorGroup, 4.9, 1.39, -0.85, Math.PI);
+  addDesktopPC(directorGroup, 4.95, 1.39, -0.85, Math.PI);
+
+  // Executive desk nameplate & brass desk lamp
+  const namePlate = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.46, 0.12, 0.14), d),
+    mats.thaiRoofGold,
+  );
+  namePlate.position.set(4.2, 1.45, -0.52);
+  directorGroup.add(namePlate);
+
+  const lampPost = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.03, 0.08, 0.34, 8), d),
+    mats.thaiRoofGold,
+  );
+  lampPost.position.set(3.65, 1.56, -1.05);
+  directorGroup.add(lampPost);
+  const lampShade = new THREE.Mesh(
+    trackGeo(new THREE.ConeGeometry(0.16, 0.14, 10), d),
+    mats.fenceGreen,
+  );
+  lampShade.position.set(3.65, 1.74, -1.05);
+  directorGroup.add(lampShade);
 
   const execChair = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.62, 1.05, 0.56), d),
+    trackGeo(new THREE.BoxGeometry(0.64, 1.08, 0.56), d),
     serverDarkMat,
   );
   execChair.position.set(4.6, 1.15, -1.68);
   directorGroup.add(execChair);
 
-  // Visitor sofa set + low coffee table on left side of Director's room
+  // 2 Visitor armchairs in front of Principal's desk
+  [3.95, 5.25].forEach((vx) => {
+    const vChair = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.56, 0.74, 0.56), d),
+      sofaGreenMat,
+    );
+    vChair.position.set(vx, 0.99, 0.18);
+    directorGroup.add(vChair);
+  });
+
+  // L-shaped VIP visitor sofa lounge + coffee table + tea set & flower vase
   const sofa = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.85, 0.74, 0.78), d),
+    trackGeo(new THREE.BoxGeometry(1.95, 0.76, 0.78), d),
     sofaGreenMat,
   );
-  sofa.position.set(1.5, 0.99, -0.4);
+  sofa.position.set(1.15, 0.99, -0.35);
   sofa.rotation.y = Math.PI / 2;
   directorGroup.add(sofa);
 
+  const sofaSide = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.45, 0.76, 0.75), d),
+    sofaGreenMat,
+  );
+  sofaSide.position.set(2.05, 0.99, 0.85);
+  directorGroup.add(sofaSide);
+
   const coffeeTable = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.7, 0.42, 1.1), d),
+    trackGeo(new THREE.BoxGeometry(0.75, 0.42, 1.15), d),
     mats.woodWarm,
   );
-  coffeeTable.position.set(2.45, 0.83, -0.4);
+  coffeeTable.position.set(2.15, 0.83, -0.3);
   directorGroup.add(coffeeTable);
 
-  // Trophy cabinet & school/national flag stands behind Director desk
+  const teaTray = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.22, 0.22, 0.05, 12), d),
+    mats.wallWhite,
+  );
+  teaTray.position.set(2.15, 1.06, -0.3);
+  directorGroup.add(teaTray);
+  const orchidVase = new THREE.Mesh(
+    trackGeo(new THREE.IcosahedronGeometry(0.12, 1), d),
+    accentPurpleMat,
+  );
+  orchidVase.position.set(2.15, 1.18, -0.58);
+  directorGroup.add(orchidVase);
+
+  // Wall Portrait & Framed School Vision Emblem + Trophy Cabinet & Royal/School Flags
+  const portraitFrame = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.15, 0.85, 0.08), d),
+    mats.thaiRoofGold,
+  );
+  portraitFrame.position.set(4.6, 2.55, backWallZ + 0.16);
+  directorGroup.add(portraitFrame);
+
   const trophyShelf = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.8, 2.15, 0.48), d),
+    trackGeo(new THREE.BoxGeometry(2.85, 2.1, 0.48), d),
     mats.woodDark,
   );
-  trophyShelf.position.set(4.6, 1.68, backWallZ + 0.42);
+  trophyShelf.position.set(4.6, 1.65, backWallZ + 0.42);
   directorGroup.add(trophyShelf);
 
-  [-0.7, 0, 0.7].forEach((tx) => {
+  [-0.85, -0.25, 0.35, 0.9].forEach((tx, tIdx) => {
     const trophy = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.11, 0.07, 0.28, 10), d),
-      mats.thaiRoofGold,
+      trackGeo(new THREE.CylinderGeometry(0.11, 0.07, 0.3, 10), d),
+      tIdx % 2 === 0 ? mats.thaiRoofGold : mats.wallWhite,
     );
-    trophy.position.set(4.6 + tx, 2.15, backWallZ + 0.44);
+    trophy.position.set(4.6 + tx, 2.16, backWallZ + 0.44);
     directorGroup.add(trophy);
+
+    const bookStack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.32, 0.28, 0.28), d),
+      tIdx % 2 === 0 ? accentRedMat : chairBlueMat,
+    );
+    bookStack.position.set(4.6 + tx, 1.54, backWallZ + 0.44);
+    directorGroup.add(bookStack);
   });
 
-  [2.7, 6.4].forEach((fx) => {
+  // National & School Flagpoles with banners behind desk
+  [
+    { fx: 2.75, mat: mats.thaiFlagMat },
+    { fx: 6.45, mat: mats.fenceGreen },
+  ].forEach(({ fx, mat }) => {
     const pole = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.035, 0.045, 2.2, 8), d),
+      trackGeo(new THREE.CylinderGeometry(0.035, 0.045, 2.25, 8), d),
       mats.thaiRoofGold,
     );
     pole.position.set(fx, 1.72, backWallZ + 0.46);
     directorGroup.add(pole);
+
+    const banner = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.45, 0.72, 0.06), d),
+      mat,
+    );
+    banner.position.set(fx + 0.16, 2.28, backWallZ + 0.54);
+    banner.rotation.z = -0.25;
+    directorGroup.add(banner);
   });
+
+  // Floor-standing Air Conditioner + 2 Indoor Potted Plants
+  const floorAC = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.55, 1.78, 0.42), d),
+    mats.wallWhite,
+  );
+  floorAC.position.set(7.25, 1.5, -2.35);
+  directorGroup.add(floorAC);
+
+  [
+    [0.65, -2.35],
+    [7.2, 1.3],
+  ].forEach(([px, pz]) => {
+    const pot = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.22, 0.16, 0.36, 12), d),
+      potCeramicMat,
+    );
+    pot.position.set(px, 0.8, pz);
+    const bush = new THREE.Mesh(
+      trackGeo(new THREE.IcosahedronGeometry(0.32, 1), d),
+      plantLeafMat,
+    );
+    bush.position.set(px, 1.18, pz);
+    directorGroup.add(pot, bush);
+  });
+
+  // Principal character seated at executive desk (08:30-16:00)
+  const dirPeople = new THREE.Group();
+  addPerson(dirPeople, 4.6, 0.62, -1.62, 0, true, true);
+  peopleGroups.push(dirPeople);
+  directorGroup.add(dirPeople);
 
   const directorHit = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(7.5, 2.9, roomDepth), d),
@@ -3019,13 +4267,21 @@ function buildBuilding1WithRooms(opts: {
   registerClickable(directorGroup, 'b1_director', clickables);
   g.add(directorGroup);
 
-  // Front Lower Wall (hidden when viewing Floor 1 interior; each room has its own entrance door & sign!)
-  const frontLowerPanel = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width, 3.15, 0.2), d),
+  // Front Lower Wall with real open doorway cutouts for ห้องบานบุรี & ห้อง ผอ.
+  buildWallWithDoorways(
+    frontLowerWallGroup,
+    width,
+    0.5,
+    3.65,
+    frontWallZ,
+    0.2,
     mats.wallCream,
+    [
+      { x: -5.9, w: 1.04, h: 2.08, baseY: 0.6 },
+      { x: 2.2, w: 1.04, h: 2.08, baseY: 0.6 },
+    ],
+    d,
   );
-  frontLowerPanel.position.set(0, 2.08, frontWallZ);
-  frontLowerWallGroup.add(frontLowerPanel);
 
   // Central double lobby doors + Room Entrance Doors & Thai Plaques for ห้องบานบุรี & ห้อง ผอ.
   const doorFrame = new THREE.Mesh(
@@ -3046,6 +4302,33 @@ function buildBuilding1WithRooms(opts: {
 
   addRoomDoorAndSign(frontLowerWallGroup, 'b1_banburi', -5.9, 0.6, frontWallZ);
   addRoomDoorAndSign(frontLowerWallGroup, 'b1_director', 2.2, 0.6, frontWallZ);
+
+  pendingEntries.push(
+    {
+      id: 'b1_banburi',
+      doorKey: 'b1_banburi',
+      localGroup: g,
+      approach: new THREE.Vector3(-6.75, 0.56, 3.05),
+      doorFront: new THREE.Vector3(-5.9, 0.56, 2.65),
+      inside: new THREE.Vector3(-6.2, 0.62, 0.95),
+      camOutside: new THREE.Vector3(-4.65, 2.25, 4.95),
+      camDoor: new THREE.Vector3(-5.8, 1.98, 2.55),
+      camInside: new THREE.Vector3(-5.55, 2.0, 1.4),
+      camInsideLook: new THREE.Vector3(-3.8, 1.55, -1.2),
+    },
+    {
+      id: 'b1_director',
+      doorKey: 'b1_director',
+      localGroup: g,
+      approach: new THREE.Vector3(1.4, 0.56, 3.05),
+      doorFront: new THREE.Vector3(2.2, 0.56, 2.65),
+      inside: new THREE.Vector3(2.9, 0.62, 0.95),
+      camOutside: new THREE.Vector3(3.35, 2.25, 4.95),
+      camDoor: new THREE.Vector3(2.35, 1.98, 2.55),
+      camInside: new THREE.Vector3(2.7, 2.0, 1.45),
+      camInsideLook: new THREE.Vector3(4.5, 1.55, -1.05),
+    },
+  );
 
   [-3.8, -2.1, 4.4, 6.2].forEach((wx) => {
     const fRoomId = wx < 0 ? 'b1_banburi' : 'b1_director';
@@ -3096,7 +4379,7 @@ function buildBuilding1WithRooms(opts: {
   classroomGroup.add(f2ClassFloor);
   addSparklingYellowLight(classroomGroup, -3.9, 3.86, 3.6);
 
-  // กระดานดำ (Green Chalkboard + wooden frame + chalk ledge) on back wall
+  // กระดานดำ (Green Chalkboard + wooden frame + chalk & eraser + clock + posters)
   const boardFrame = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(3.8, 1.35, 0.1), d),
     mats.woodWarm,
@@ -3111,7 +4394,6 @@ function buildBuilding1WithRooms(opts: {
   chalkboard.position.set(-3.9, 5.25, backWallZ + 0.18);
   classroomGroup.add(chalkboard);
 
-  // Chalk lines accent on board
   const chalkNote = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(2.1, 0.05, 0.03), d),
     mats.wallWhite,
@@ -3119,50 +4401,123 @@ function buildBuilding1WithRooms(opts: {
   chalkNote.position.set(-4.2, 5.42, backWallZ + 0.25);
   classroomGroup.add(chalkNote);
 
-  // Teacher desk & chair at front-left facing students
-  const teacherDesk = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.35, 0.72, 0.68), d),
+  const boardEraser = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.18, 0.06, 0.07), d),
+    mats.woodDark,
+  );
+  boardEraser.position.set(-2.65, 4.66, backWallZ + 0.24);
+  classroomGroup.add(boardEraser);
+
+  // Wall clock above chalkboard + academic posters on both sides
+  const wallClock = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.22, 0.22, 0.06, 16), d),
+    mats.wallWhite,
+  );
+  wallClock.rotation.x = Math.PI / 2;
+  wallClock.position.set(-3.9, 6.18, backWallZ + 0.18);
+  classroomGroup.add(wallClock);
+
+  [
+    { px: -6.45, mat: accentYellowMat },
+    { px: -1.35, mat: chairBlueMat },
+  ].forEach(({ px, mat }) => {
+    const poster = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.92, 1.15, 0.04), d),
+      mat,
+    );
+    poster.position.set(px, 5.28, backWallZ + 0.16);
+    classroomGroup.add(poster);
+  });
+
+  // Back-corner student bookcase + cleaning corner (broom & bin)
+  const classShelf = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.5, 1.65, 1.45), d),
     mats.woodWarm,
   );
-  teacherDesk.position.set(-6.1, 4.22, -1.85);
+  classShelf.position.set(-7.35, 4.68, 0.65);
+  classroomGroup.add(classShelf);
+
+  const trashBin = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.18, 0.14, 0.42, 10), d),
+    chairBlueMat,
+  );
+  trashBin.position.set(-0.55, 4.07, -2.35);
+  classroomGroup.add(trashBin);
+
+  // Teacher desk with laptop, textbook stack & pen cup
+  const teacherDesk = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.42, 0.72, 0.68), d),
+    mats.woodWarm,
+  );
+  teacherDesk.position.set(-6.1, 4.22, -1.88);
   classroomGroup.add(teacherDesk);
 
-  // 6 Student Desks & Chairs arranged in 2 rows x 3 columns facing the blackboard
+  const tBookStack = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.32, 0.12, 0.24), d),
+    accentRedMat,
+  );
+  tBookStack.position.set(-5.68, 4.64, -1.88);
+  classroomGroup.add(tBookStack);
+
+  const tLaptop = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.38, 0.03, 0.26), d),
+    serverDarkMat,
+  );
+  tLaptop.position.set(-6.22, 4.6, -1.85);
+  classroomGroup.add(tLaptop);
+
+  // 9 Student Desks & Chairs (3 rows x 3 columns) with notebooks, pencils & hanging bags
   const classPeople = new THREE.Group();
   addPerson(classPeople, -4.6, 3.86, -2.05, 0, false, true); // คุณครูหน้ากระดาน
 
-  [-5.7, -3.9, -2.1].forEach((dx) => {
-    [-0.45, 0.85].forEach((dz) => {
+  const bagMats = [chairBlueMat, accentRedMat, accentPurpleMat];
+  [-5.7, -3.9, -2.1].forEach((dx, colIdx) => {
+    [-0.95, 0.05, 1.05].forEach((dz, rowIdx) => {
       const deskTop = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.92, 0.08, 0.56), d),
+        trackGeo(new THREE.BoxGeometry(0.92, 0.08, 0.52), d),
         mats.woodWarm,
       );
       deskTop.position.set(dx, 4.48, dz);
       classroomGroup.add(deskTop);
 
       const deskBase = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.8, 0.6, 0.44), d),
+        trackGeo(new THREE.BoxGeometry(0.8, 0.6, 0.4), d),
         techGreyMat,
       );
       deskBase.position.set(dx, 4.16, dz);
       classroomGroup.add(deskBase);
 
+      // Open notebook on student desk
+      const notebook = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.28, 0.03, 0.2), d),
+        mats.wallWhite,
+      );
+      notebook.position.set(dx - 0.12, 4.54, dz);
+      classroomGroup.add(notebook);
+
       const chairSeat = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.42, 0.06, 0.42), d),
+        trackGeo(new THREE.BoxGeometry(0.42, 0.06, 0.4), d),
         mats.woodWarm,
       );
-      chairSeat.position.set(dx, 4.22, dz + 0.44);
+      chairSeat.position.set(dx, 4.22, dz + 0.42);
       classroomGroup.add(chairSeat);
 
       const chairBack = new THREE.Mesh(
         trackGeo(new THREE.BoxGeometry(0.42, 0.42, 0.06), d),
         mats.woodWarm,
       );
-      chairBack.position.set(dx, 4.44, dz + 0.62);
+      chairBack.position.set(dx, 4.44, dz + 0.59);
       classroomGroup.add(chairBack);
 
-      // Seated student (toggled by 08:30-16:00 schedule!)
-      addPerson(classPeople, dx, 3.86, dz + 0.42, Math.PI, true, false);
+      const backpack = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.28, 0.34, 0.12), d),
+        bagMats[(colIdx + rowIdx) % bagMats.length],
+      );
+      backpack.position.set(dx, 4.38, dz + 0.66);
+      classroomGroup.add(backpack);
+
+      // Seated student (08:30-16:00)
+      addPerson(classPeople, dx, 3.86, dz + 0.4, Math.PI, true, false);
     });
   });
 
@@ -3193,7 +4548,7 @@ function buildBuilding1WithRooms(opts: {
     compGroup.add(labFloor);
     addSparklingYellowLight(compGroup, centerX, 3.86, 2.4);
 
-    // Wall-mounted Smart TV / Projector Screen on back wall
+    // Wall-mounted Smart TV / Projector Screen + AC + Ceiling Projector
     const tvFrame = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(1.75, 0.98, 0.08), d),
       serverDarkMat,
@@ -3208,7 +4563,6 @@ function buildBuilding1WithRooms(opts: {
     tvScreen.position.set(centerX - 0.35, 5.38, backWallZ + 0.21);
     compGroup.add(tvScreen);
 
-    // Wall-mounted Air Conditioner unit above smart TV
     const acUnit = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(1.25, 0.32, 0.24), d),
       mats.wallWhite,
@@ -3216,63 +4570,121 @@ function buildBuilding1WithRooms(opts: {
     acUnit.position.set(centerX - 0.35, 6.28, backWallZ + 0.22);
     compGroup.add(acUnit);
 
-    // Electronic Server Rack + Network Router/Switch + Green LED indicators
+    const projector = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.34, 0.12, 0.28), d),
+      mats.wallWhite,
+    );
+    projector.position.set(centerX - 0.35, 6.42, -0.45);
+    compGroup.add(projector);
+
+    // Electronic Server Rack + Fiber-Optic Patch Rack + Glowing Status LEDs + Router
     const rack = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.68, 1.95, 0.56), d),
+      trackGeo(new THREE.BoxGeometry(0.68, 1.98, 0.56), d),
       serverDarkMat,
     );
-    rack.position.set(centerX + 1.25, 4.84, backWallZ + 0.42);
+    rack.position.set(centerX + 1.25, 4.86, backWallZ + 0.42);
     compGroup.add(rack);
 
-    [4.45, 4.85, 5.25, 5.55].forEach((ly) => {
+    [4.4, 4.78, 5.16, 5.54].forEach((ly, lIdx) => {
       const ledBar = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.46, 0.05, 0.04), d),
-        ledGreenMat,
+        trackGeo(new THREE.BoxGeometry(0.48, 0.05, 0.04), d),
+        lIdx % 2 === 0 ? ledGreenMat : accentCyanMat,
       );
       ledBar.position.set(centerX + 1.25, ly, backWallZ + 0.71);
       compGroup.add(ledBar);
     });
 
-    // Wi-Fi Router / Electronics Switch box on side table
     const routerBox = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.32, 0.09, 0.22), d),
+      trackGeo(new THREE.BoxGeometry(0.34, 0.09, 0.22), d),
       techGreyMat,
     );
-    routerBox.position.set(centerX + 1.25, 5.88, backWallZ + 0.42);
+    routerBox.position.set(centerX + 1.25, 5.9, backWallZ + 0.42);
     compGroup.add(routerBox);
 
-    // 2 Lab Rows of Long Computer Tables with 6 PCs (3 per row) + chairs
+    // Electronics & Robotics Maker Bench (3D Printer + Oscilloscope + Circuit Boards)
+    const makerBench = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.05, 0.72, 0.52), d),
+      mats.wallWhite,
+    );
+    makerBench.position.set(centerX - 1.22, 4.22, -1.92);
+    compGroup.add(makerBench);
+
+    // 3D Printer frame on maker bench
+    const printerFrame = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.36, 0.42, 0.32), d),
+      serverDarkMat,
+    );
+    printerFrame.position.set(centerX - 1.45, 4.79, -1.92);
+    compGroup.add(printerFrame);
+    const printerBed = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.24, 0.04, 0.24), d),
+      accentCyanMat,
+    );
+    printerBed.position.set(centerX - 1.45, 4.68, -1.92);
+    compGroup.add(printerBed);
+
+    // Oscilloscope / Microcontroller test unit
+    const scopeBox = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.32, 0.22, 0.22), d),
+      techGreyMat,
+    );
+    scopeBox.position.set(centerX - 0.96, 4.69, -1.92);
+    compGroup.add(scopeBox);
+    const scopeScreen = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(0.18, 0.12), d),
+      ledGreenMat,
+    );
+    scopeScreen.position.set(centerX - 0.96, 4.71, -1.8);
+    compGroup.add(scopeScreen);
+
+    // 2 Lab Rows of Long Computer Tables with 6 PCs + Headphones + UPS + Chairs
     const compPeople = new THREE.Group();
-    addPerson(compPeople, centerX - 1.15, 3.86, -1.9, 0, false, true); // คุณครูคอมพิวเตอร์
+    addPerson(compPeople, centerX - 0.4, 3.86, -1.95, 0, false, true); // คุณครูคอมพิวเตอร์
 
     [-0.55, 0.8].forEach((rowZ) => {
+      const benchX = centerX + 0.35;
       const bench = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(2.85, 0.08, 0.68), d),
+        trackGeo(new THREE.BoxGeometry(2.45, 0.08, 0.72), d),
         mats.wallWhite,
       );
-      bench.position.set(centerX, 4.52, rowZ);
+      bench.position.set(benchX, 4.52, rowZ);
       compGroup.add(bench);
 
       const legs = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(2.65, 0.64, 0.5), d),
+        trackGeo(new THREE.BoxGeometry(2.24, 0.64, 0.52), d),
         techGreyMat,
       );
-      legs.position.set(centerX, 4.18, rowZ);
+      legs.position.set(benchX, 4.18, rowZ);
       compGroup.add(legs);
 
-      [-0.92, 0, 0.92].forEach((offsetX, idx) => {
-        addDesktopPC(compGroup, centerX + offsetX, 4.56, rowZ, Math.PI);
+      // UPS battery unit under table
+      const ups = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.24, 0.34, 0.36), d),
+        serverDarkMat,
+      );
+      ups.position.set(benchX - 1.0, 4.03, rowZ);
+      compGroup.add(ups);
+
+      [-0.82, 0, 0.82].forEach((offsetX, idx) => {
+        addDesktopPC(compGroup, benchX + offsetX, 4.56, rowZ, Math.PI);
+
+        // Mousepad & headset next to each computer
+        const headset = new THREE.Mesh(
+          trackGeo(new THREE.TorusGeometry(0.08, 0.02, 6, 10, Math.PI), d),
+          accentCyanMat,
+        );
+        headset.position.set(benchX + offsetX - 0.22, 4.62, rowZ + 0.08);
+        compGroup.add(headset);
 
         const chair = new THREE.Mesh(
           trackGeo(new THREE.BoxGeometry(0.38, 0.44, 0.38), d),
           chairBlueMat,
         );
-        chair.position.set(centerX + offsetX, 4.12, rowZ + 0.52);
+        chair.position.set(benchX + offsetX, 4.12, rowZ + 0.54);
         compGroup.add(chair);
 
-        // Seated students at computers during school hours (08:30-16:00)
         if (!(roomId === 'b1_computer_2' && rowZ > 0 && idx === 2)) {
-          addPerson(compPeople, centerX + offsetX, 3.86, rowZ + 0.5, Math.PI, true, false);
+          addPerson(compPeople, benchX + offsetX, 3.86, rowZ + 0.52, Math.PI, true, false);
         }
       });
     });
@@ -3294,17 +4706,65 @@ function buildBuilding1WithRooms(opts: {
   buildComputerRoom('b1_computer_1', 2.0, 3.65);
   buildComputerRoom('b1_computer_2', 5.8, 3.65);
 
-  // Front Upper Wall (hidden in 'floor2' & 'floor1' cutaway modes; each room has its own entrance door & sign!)
-  const frontUpperPanel = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width, 3.22, 0.2), d),
+  // Front Upper Wall with real open doorway cutouts for Floor 2 rooms
+  buildWallWithDoorways(
+    frontUpperWallGroup,
+    width,
+    3.71,
+    6.93,
+    frontWallZ,
+    0.2,
     mats.wallCream,
+    [
+      { x: -6.3, w: 1.04, h: 2.08, baseY: 3.82 },
+      { x: 0.9, w: 0.84, h: 2.08, baseY: 3.82 },
+      { x: 4.7, w: 0.84, h: 2.08, baseY: 3.82 },
+    ],
+    d,
   );
-  frontUpperPanel.position.set(0, 5.32, frontWallZ);
-  frontUpperWallGroup.add(frontUpperPanel);
 
   addRoomDoorAndSign(frontUpperWallGroup, 'b1_classroom', -6.3, 3.82, frontWallZ);
   addRoomDoorAndSign(frontUpperWallGroup, 'b1_computer_1', 0.9, 3.82, frontWallZ, true);
   addRoomDoorAndSign(frontUpperWallGroup, 'b1_computer_2', 4.7, 3.82, frontWallZ, true);
+
+  pendingEntries.push(
+    {
+      id: 'b1_classroom',
+      doorKey: 'b1_classroom',
+      localGroup: g,
+      approach: new THREE.Vector3(-7.05, 3.74, 2.72),
+      doorFront: new THREE.Vector3(-6.3, 3.74, 2.55),
+      inside: new THREE.Vector3(-6.65, 3.86, 0.85),
+      camOutside: new THREE.Vector3(-5.05, 5.22, 3.22),
+      camDoor: new THREE.Vector3(-6.2, 5.15, 2.15),
+      camInside: new THREE.Vector3(-5.95, 5.22, 1.48),
+      camInsideLook: new THREE.Vector3(-3.8, 4.82, -1.65),
+    },
+    {
+      id: 'b1_computer_1',
+      doorKey: 'b1_computer_1',
+      localGroup: g,
+      approach: new THREE.Vector3(0.35, 3.74, 2.72),
+      doorFront: new THREE.Vector3(0.9, 3.74, 2.55),
+      inside: new THREE.Vector3(0.65, 3.86, 0.9),
+      camOutside: new THREE.Vector3(2.05, 5.22, 3.22),
+      camDoor: new THREE.Vector3(0.95, 5.15, 2.15),
+      camInside: new THREE.Vector3(0.88, 5.2, 1.45),
+      camInsideLook: new THREE.Vector3(2.15, 4.85, -1.45),
+    },
+    {
+      id: 'b1_computer_2',
+      doorKey: 'b1_computer_2',
+      localGroup: g,
+      approach: new THREE.Vector3(4.15, 3.74, 2.72),
+      doorFront: new THREE.Vector3(4.7, 3.74, 2.55),
+      inside: new THREE.Vector3(4.45, 3.86, 0.9),
+      camOutside: new THREE.Vector3(5.85, 5.22, 3.22),
+      camDoor: new THREE.Vector3(4.75, 5.15, 2.15),
+      camInside: new THREE.Vector3(4.68, 5.2, 1.45),
+      camInsideLook: new THREE.Vector3(5.95, 4.85, -1.45),
+    },
+  );
 
   [-4.4, -2.1, 2.6, 6.4].forEach((wx) => {
     const f2RoomId =
@@ -3324,18 +4784,6 @@ function buildBuilding1WithRooms(opts: {
     wGroup.add(frame, pane);
     registerClickable(wGroup, f2RoomId, clickables);
     frontUpperWallGroup.add(wGroup);
-  });
-
-  // Bright warm-yellow sparkling interior lighting inside Building 1 rooms (always active & vibrant!)
-  [
-    [-3.9, 2.9],
-    [3.9, 2.9],
-    [-3.9, 6.0],
-    [3.9, 6.0],
-  ].forEach(([lx, ly]) => {
-    const roomLight = new THREE.PointLight(0xffe066, 2.8, 11, 1.4);
-    roomLight.position.set(lx, ly, roomCenterZ + 0.2);
-    g.add(roomLight);
   });
 
   enableShadows(g);
@@ -3362,12 +4810,25 @@ function buildBuilding2WithRooms(opts: {
   disposables: NightLightRefs['disposables'];
   nightRefs: NightLightRefs;
   clickables: THREE.Object3D[];
+  doorAnimators: Record<string, DoorAnimator>;
+  pendingEntries: PendingRoomEntry[];
 }): {
   group: THREE.Group;
   peopleGroups: THREE.Group[];
   cutaway: BuildSceneResult['b2Cutaway'];
 } {
-  const { x, z, width, depth, mats, disposables: d, nightRefs, clickables } = opts;
+  const {
+    x,
+    z,
+    width,
+    depth,
+    mats,
+    disposables: d,
+    nightRefs,
+    clickables,
+    doorAnimators,
+    pendingEntries,
+  } = opts;
   const g = new THREE.Group();
   g.position.set(x, 0, z);
 
@@ -3538,33 +4999,55 @@ function buildBuilding2WithRooms(opts: {
     const dw = compact ? 0.78 : 0.98;
     const dh = 2.05;
 
-    const frame = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw + 0.14, dh + 0.08, 0.24), d),
+    // 3-piece hollow door frame (left jamb, right jamb, top lintel)
+    const jambL = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, dh + 0.04, 0.24), d),
       mats.wallWhite,
     );
-    frame.position.set(doorX, floorBaseY + dh / 2, doorZ + 0.03);
-    dg.add(frame);
+    jambL.position.set(doorX - dw / 2 - 0.04, floorBaseY + dh / 2, doorZ + 0.02);
+    const jambR = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, dh + 0.04, 0.24), d),
+      mats.wallWhite,
+    );
+    jambR.position.set(doorX + dw / 2 + 0.04, floorBaseY + dh / 2, doorZ + 0.02);
+    const lintel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(dw + 0.16, 0.09, 0.24), d),
+      mats.wallWhite,
+    );
+    lintel.position.set(doorX, floorBaseY + dh + 0.02, doorZ + 0.02);
+    dg.add(jambL, jambR, lintel);
+
+    // Hinged door swinging outward onto porch/balcony
+    const doorPivot = new THREE.Group();
+    doorPivot.position.set(doorX - dw / 2, floorBaseY + dh / 2 - 0.02, doorZ + 0.08);
 
     const doorPanel = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw, dh - 0.06, 0.26), d),
+      trackGeo(new THREE.BoxGeometry(dw, dh - 0.06, 0.07), d),
       mats.woodWarm,
     );
-    doorPanel.position.set(doorX, floorBaseY + dh / 2 - 0.02, doorZ + 0.04);
-    dg.add(doorPanel);
+    doorPanel.position.set(dw / 2, 0, 0);
+    doorPivot.add(doorPanel);
 
     const doorGlass = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(dw * 0.62, 0.7, 0.28), d),
+      trackGeo(new THREE.BoxGeometry(dw * 0.62, 0.7, 0.09), d),
       mats.windowMat,
     );
-    doorGlass.position.set(doorX, floorBaseY + dh - 0.5, doorZ + 0.04);
-    dg.add(doorGlass);
+    doorGlass.position.set(dw / 2, dh / 2 - 0.5, 0);
+    doorPivot.add(doorGlass);
 
     const handle = new THREE.Mesh(
       trackGeo(new THREE.SphereGeometry(0.05, 10, 8), d),
       mats.thaiRoofGold,
     );
-    handle.position.set(doorX + dw * 0.33, floorBaseY + 0.96, doorZ + 0.19);
-    dg.add(handle);
+    handle.position.set(dw * 0.83, -0.06, 0.065);
+    doorPivot.add(handle);
+    dg.add(doorPivot);
+
+    doorAnimators[roomId] = {
+      pivots: [{ pivot: doorPivot, closedAngle: 0, openAngle: -1.72 }],
+      currentOpen: 0,
+      targetOpen: 0,
+    };
 
     const signMat = mats.roomDoorSigns[roomId];
     if (signMat) {
@@ -3837,64 +5320,119 @@ function buildBuilding2WithRooms(opts: {
   digiGlassSide.position.set(-4.42, 1.82, -1.6);
   libGroup.add(digiGlassSide);
 
-  // Digital search bench + 3 glowing search terminals + digital kiosk inside glass zone
+  // Digital search bench + 3 glowing search terminals + tablet charging stand + scanner/printer
   const digiBench = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.1, 0.72, 0.62), d),
+    trackGeo(new THREE.BoxGeometry(2.2, 0.72, 0.64), d),
     mats.wallWhite,
   );
   digiBench.position.set(-5.7, 0.96, -2.35);
   libGroup.add(digiBench);
 
-  [-6.35, -5.7, -5.05].forEach((tx) => {
+  [-6.4, -5.7, -5.0].forEach((tx) => {
     addSearchPC(libGroup, tx, 1.32, -2.35, 0);
     const stool = new THREE.Mesh(
       trackGeo(new THREE.CylinderGeometry(0.18, 0.18, 0.44, 10), d),
       chairTealMat,
     );
-    stool.position.set(tx, 0.84, -1.78);
+    stool.position.set(tx, 0.84, -1.75);
     libGroup.add(stool);
   });
 
-  // Tall Digital Search Kiosk facing library floor
+  // Glowing Digital Search Wall Board & Wi-Fi Router inside digital corner
+  const digiWallScreen = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(1.4, 0.62), d),
+    screenGlowMat,
+  );
+  digiWallScreen.position.set(-5.7, 2.38, backWallZ + 0.18);
+  libGroup.add(digiWallScreen);
+
   const kiosk = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(0.5, 1.45, 0.35), d),
     serverDarkMat,
   );
   kiosk.position.set(-4.75, 1.35, -0.75);
   libGroup.add(kiosk);
+  const kioskScreen = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(0.38, 0.48), d),
+    screenGlowMat,
+  );
+  kioskScreen.position.set(-4.75, 1.55, -0.56);
+  libGroup.add(kioskScreen);
 
-  // Library Bookshelves filled with colorful books (east side of Library)
-  [-3.2, -2.1].forEach((bx) => {
+  // 3 Double-Sided Library Bookshelves packed with colorful books
+  [-3.85, -2.85, -1.95].forEach((bx) => {
     const shelf = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.42, 2.1, 2.6), d),
+      trackGeo(new THREE.BoxGeometry(0.42, 2.15, 2.55), d),
       mats.woodDark,
     );
-    shelf.position.set(bx, 1.65, -1.35);
+    shelf.position.set(bx, 1.68, -1.35);
     libGroup.add(shelf);
 
-    [1.15, 1.65, 2.15].forEach((ry, rIdx) => {
+    [1.1, 1.55, 2.0, 2.45].forEach((ry, rIdx) => {
       const bookRow = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.46, 0.24, 2.35), d),
-        bookColors[rIdx % bookColors.length],
+        trackGeo(new THREE.BoxGeometry(0.46, 0.24, 2.32), d),
+        bookColors[(rIdx + Math.round(Math.abs(bx))) % bookColors.length],
       );
       bookRow.position.set(bx, ry, -1.35);
       libGroup.add(bookRow);
     });
   });
 
-  // Reading table + chairs + librarian counter near front/stairs
+  // Reading table + 4 chairs + open books & study lamp + cozy beanbags + magazine rack + book cart
   const readTable = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.75, 0.72, 0.95), d),
+    trackGeo(new THREE.BoxGeometry(1.85, 0.72, 0.98), d),
     mats.woodWarm,
   );
-  readTable.position.set(-3.1, 0.96, 0.75);
+  readTable.position.set(-3.1, 0.96, 0.72);
   libGroup.add(readTable);
 
-  [-3.6, -2.6].forEach((cx) => {
+  // Open books & reading lamp on reading table
+  [-3.55, -2.65].forEach((bx, bIdx) => {
+    const openBook = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.34, 0.05, 0.24), d),
+      mats.wallWhite,
+    );
+    openBook.position.set(bx, 1.34, 0.72);
+    libGroup.add(openBook);
+
     const c1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.45, 0.38), d), chairTealMat);
-    c1.position.set(cx, 0.85, 0.12);
-    libGroup.add(c1);
+    c1.position.set(bx, 0.85, 0.05);
+    const c2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.45, 0.38), d), chairTealMat);
+    c2.position.set(bx, 0.85, 1.36);
+    libGroup.add(c1, c2);
+
+    if (bIdx === 0) {
+      const lamp = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.11, 0.07, 0.32, 10), d),
+        mats.sparkleLedYellow,
+      );
+      lamp.position.set(-3.1, 1.48, 0.72);
+      libGroup.add(lamp);
+    }
   });
+
+  // Rolling Book Cart & Librarian Circulation Desk shifted right so library doorway (-5.8) is clear
+  const bookCart = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.68, 0.82, 0.42), d),
+    mats.fenceGreen,
+  );
+  bookCart.position.set(-4.55, 1.02, -0.05);
+  libGroup.add(bookCart);
+
+  const librarianDesk = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.35, 0.92, 0.56), d),
+    mats.wallWhite,
+  );
+  librarianDesk.position.set(-4.65, 1.06, 1.25);
+  libGroup.add(librarianDesk);
+  addSearchPC(libGroup, -4.65, 1.52, 1.25, Math.PI);
+
+  const libPeople = new THREE.Group();
+  addPerson(libPeople, -4.65, 0.62, 0.72, 0, false, true); // บรรณารักษ์
+  addPerson(libPeople, -3.55, 0.62, 0.05, 0, true, false); // นักเรียนอ่านหนังสือ
+  addPerson(libPeople, -5.7, 0.62, -1.75, Math.PI, true, false); // นักเรียนสืบค้นดิจิทัล
+  peopleGroups.push(libPeople);
+  libGroup.add(libPeople);
 
   // Corner Doorway threshold directly connecting Library to Left Staircase!
   const sideDoorFrame = new THREE.Mesh(
@@ -3920,53 +5458,120 @@ function buildBuilding2WithRooms(opts: {
   labGroup.add(labFloor);
   addSparklingYellowLight(labGroup, 0.6, 0.6, 3.0);
 
-  // Chemical & glassware storage cabinet along back wall
-  const chemCabinet = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.5, 2.1, 0.48), d),
+  // Chemical Fume Hood (ตู้ดูดควัน) + Glassware Cabinet + Periodic Table Chart + Fire Extinguisher
+  const fumeHood = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.15, 2.18, 0.68), d),
     mats.wallWhite,
   );
-  chemCabinet.position.set(0.6, 1.65, backWallZ + 0.4);
+  fumeHood.position.set(-0.78, 1.7, backWallZ + 0.48);
+  labGroup.add(fumeHood);
+  const fumeSash = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.95, 0.9, 0.06), d),
+    glassPartMat,
+  );
+  fumeSash.position.set(-0.78, 1.88, backWallZ + 0.84);
+  labGroup.add(fumeSash);
+
+  const chemCabinet = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.45, 2.08, 0.48), d),
+    mats.wallWhite,
+  );
+  chemCabinet.position.set(1.78, 1.64, backWallZ + 0.4);
   labGroup.add(chemCabinet);
 
-  // 2 Dark Lab Island Benches with glowing flasks/beakers & microscope
-  [-0.9, 0.6].forEach((lz, bIdx) => {
+  // Periodic Table Wall Chart centered on back wall
+  const periodicChart = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.18, 0.82, 0.05), d),
+    screenGlowMat,
+  );
+  periodicChart.position.set(0.45, 2.28, backWallZ + 0.16);
+  labGroup.add(periodicChart);
+
+  // Red Fire Extinguisher beside entrance
+  const extinguisher = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.52, 10), d),
+    bookColors[0],
+  );
+  extinguisher.position.set(-1.32, 0.88, 1.55);
+  labGroup.add(extinguisher);
+
+  // 2 Dark Lab Island Benches with Microscopes, Bunsen Burners, Test-Tube Racks, Flasks, Sinks & Stools
+  [-0.9, 0.62].forEach((lz, bIdx) => {
     const bench = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(3.0, 0.82, 0.84), d),
+      trackGeo(new THREE.BoxGeometry(3.15, 0.82, 0.86), d),
       labBenchDark,
     );
     bench.position.set(0.6, 1.02, lz);
     labGroup.add(bench);
 
-    // Colorful beakers / flasks
+    // Wash sink & chrome faucet at end of bench
+    const faucet = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 0.22, 8), d),
+      mats.metalPole,
+    );
+    faucet.position.set(-0.78, 1.54, lz);
+    labGroup.add(faucet);
+
+    // Colorful beakers / flasks & test-tube rack
     [
-      { ox: -0.95, mat: chemCyanMat },
-      { ox: -0.65, mat: chemGreenMat },
-      { ox: 0.7, mat: chemAmberMat },
+      { ox: -0.45, mat: chemCyanMat },
+      { ox: -0.22, mat: chemGreenMat },
+      { ox: 0.72, mat: chemAmberMat },
+      { ox: 0.96, mat: chemCyanMat },
     ].forEach(({ ox, mat }) => {
       const flask = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.06, 0.11, 0.24, 10), d),
+        trackGeo(new THREE.CylinderGeometry(0.055, 0.1, 0.24, 10), d),
         mat,
       );
       flask.position.set(0.6 + ox, 1.55, lz);
       labGroup.add(flask);
     });
 
-    // Microscope on first bench
-    if (bIdx === 0) {
-      const scopeBase = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.2, 0.08, 0.24), d),
-        serverDarkMat,
+    // Bunsen burner with glowing blue-orange flame
+    const burner = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.04, 0.08, 0.16, 8), d),
+      mats.metalPole,
+    );
+    burner.position.set(0.6 + (bIdx === 0 ? 0.36 : -0.36), 1.51, lz);
+    labGroup.add(burner);
+    const flame = new THREE.Mesh(
+      trackGeo(new THREE.ConeGeometry(0.04, 0.12, 8), d),
+      candleFlameMat,
+    );
+    flame.position.set(0.6 + (bIdx === 0 ? 0.36 : -0.36), 1.65, lz);
+    labGroup.add(flame);
+
+    // Microscope on each lab bench
+    const scopeBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.2, 0.08, 0.24), d),
+      serverDarkMat,
+    );
+    scopeBase.position.set(0.65, 1.47, lz);
+    labGroup.add(scopeBase);
+    const scopeArm = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.28, 0.08), d),
+      mats.wallWhite,
+    );
+    scopeArm.position.set(0.65, 1.63, lz - 0.05);
+    labGroup.add(scopeArm);
+
+    // 4 Lab stools tucked along each bench
+    [-0.85, -0.25, 0.35, 0.95].forEach((sx) => {
+      const stool = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.16, 0.16, 0.48, 10), d),
+        chairTealMat,
       );
-      scopeBase.position.set(0.65, 1.47, lz);
-      labGroup.add(scopeBase);
-      const scopeArm = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(0.08, 0.28, 0.08), d),
-        mats.wallWhite,
-      );
-      scopeArm.position.set(0.65, 1.63, lz - 0.05);
-      labGroup.add(scopeArm);
-    }
+      stool.position.set(0.6 + sx, 0.86, lz + 0.56);
+      labGroup.add(stool);
+    });
   });
+
+  const labPeople = new THREE.Group();
+  addPerson(labPeople, -0.25, 0.62, -1.75, 0, false, true); // ครูวิทย์
+  addPerson(labPeople, 0.35, 0.62, -0.34, Math.PI, true, false);
+  addPerson(labPeople, 0.95, 0.62, 1.18, Math.PI, true, false);
+  peopleGroups.push(labPeople);
+  labGroup.add(labPeople);
 
   const labHit = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.1, 2.9, roomDepth), d), hitboxMat);
   labHit.position.set(0.6, 2.05, roomCenterZ);
@@ -3984,58 +5589,146 @@ function buildBuilding2WithRooms(opts: {
   sciMediaGroup.add(sciMediaFloor);
   addSparklingYellowLight(sciMediaGroup, 4.9, 0.6, 3.0);
 
-  // Back-wall Science Display Screen + Science Teaching Media Cabinet
+  // Back-wall Science Display Screen + Glass Showcase (Skeleton/Volcano/DNA Models)
   const mediaBoard = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.1, 1.15, 0.08), d),
+    trackGeo(new THREE.BoxGeometry(2.05, 1.12, 0.08), d),
     serverDarkMat,
   );
-  mediaBoard.position.set(4.3, 1.92, backWallZ + 0.18);
+  mediaBoard.position.set(4.1, 1.95, backWallZ + 0.18);
   sciMediaGroup.add(mediaBoard);
 
   const mediaScreen = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(1.9, 0.96), d),
+    trackGeo(new THREE.PlaneGeometry(1.86, 0.94), d),
     screenGlowMat,
   );
-  mediaScreen.position.set(4.3, 1.92, backWallZ + 0.23);
+  mediaScreen.position.set(4.1, 1.95, backWallZ + 0.23);
   sciMediaGroup.add(mediaScreen);
 
   const mediaCabinet = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.1, 2.0, 0.48), d),
+    trackGeo(new THREE.BoxGeometry(1.45, 2.05, 0.52), d),
     mats.woodWarm,
   );
-  mediaCabinet.position.set(6.15, 1.6, backWallZ + 0.4);
+  mediaCabinet.position.set(6.05, 1.62, backWallZ + 0.42);
   sciMediaGroup.add(mediaCabinet);
 
-  // Teacher demonstration bench + Terrestrial Globe teaching model + Student lab tables
-  const demoBench = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.75, 0.78, 0.72), d),
+  // Glass display case front + DNA & Volcano teaching models inside showcase
+  const showcaseGlass = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.36, 1.6, 0.06), d),
+    glassPartMat,
+  );
+  showcaseGlass.position.set(6.05, 1.65, backWallZ + 0.7);
+  sciMediaGroup.add(showcaseGlass);
+
+  const volcanoModel = new THREE.Mesh(
+    trackGeo(new THREE.ConeGeometry(0.22, 0.34, 10), d),
     mats.woodDark,
   );
-  demoBench.position.set(4.6, 0.99, -1.55);
+  volcanoModel.position.set(5.72, 1.48, backWallZ + 0.48);
+  sciMediaGroup.add(volcanoModel);
+  const lavaTip = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.08, 8, 6), d),
+    candleFlameMat,
+  );
+  lavaTip.position.set(5.72, 1.66, backWallZ + 0.48);
+  sciMediaGroup.add(lavaTip);
+
+  const dnaHelix = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 0.48, 8), d),
+    chemGreenMat,
+  );
+  dnaHelix.position.set(6.35, 1.56, backWallZ + 0.48);
+  sciMediaGroup.add(dnaHelix);
+
+  // Human Anatomy Skeleton Model standing beside demonstration bench
+  const skelPole = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.03, 0.14, 1.35, 8), d),
+    mats.metalPole,
+  );
+  skelPole.position.set(3.2, 1.3, -1.85);
+  sciMediaGroup.add(skelPole);
+  const skelTorso = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.26, 0.48, 0.16), d),
+    mats.wallWhite,
+  );
+  skelTorso.position.set(3.2, 1.45, -1.85);
+  sciMediaGroup.add(skelTorso);
+  const skelSkull = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.13, 10, 8), d),
+    mats.wallWhite,
+  );
+  skelSkull.position.set(3.2, 1.84, -1.85);
+  sciMediaGroup.add(skelSkull);
+
+  // Teacher demonstration bench + Terrestrial Globe + Solar System Orbital Model
+  const demoBench = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.95, 0.78, 0.72), d),
+    mats.woodDark,
+  );
+  demoBench.position.set(4.65, 0.99, -1.55);
   sciMediaGroup.add(demoBench);
 
   const globeStand = new THREE.Mesh(
     trackGeo(new THREE.CylinderGeometry(0.06, 0.14, 0.22, 10), d),
     mats.thaiRoofGold,
   );
-  globeStand.position.set(4.15, 1.49, -1.55);
+  globeStand.position.set(4.0, 1.49, -1.55);
   sciMediaGroup.add(globeStand);
 
   const globeSphere = new THREE.Mesh(
     trackGeo(new THREE.SphereGeometry(0.2, 14, 12), d),
     chemCyanMat,
   );
-  globeSphere.position.set(4.15, 1.72, -1.55);
+  globeSphere.position.set(4.0, 1.72, -1.55);
   sciMediaGroup.add(globeSphere);
 
+  // Solar System Model (Sun + Orbiting Planets) on demo bench
+  const solarSun = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.14, 10, 10), d),
+    chemAmberMat,
+  );
+  solarSun.position.set(5.15, 1.62, -1.55);
+  sciMediaGroup.add(solarSun);
+  const orbitRing = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.32, 0.015, 6, 18), d),
+    mats.metalPole,
+  );
+  orbitRing.rotation.x = Math.PI / 2;
+  orbitRing.position.set(5.15, 1.62, -1.55);
+  sciMediaGroup.add(orbitRing);
+
+  // Student activity tables equipped with science media kits, microscopes & chairs
   [-0.2, 0.95].forEach((tz) => {
     const sTable = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(2.6, 0.72, 0.68), d),
+      trackGeo(new THREE.BoxGeometry(2.7, 0.72, 0.68), d),
       mats.wallWhite,
     );
     sTable.position.set(4.9, 0.96, tz);
     sciMediaGroup.add(sTable);
+
+    // Science kits & prism/beakers on tables
+    [-0.75, 0.75].forEach((kx, kIdx) => {
+      const kitBox = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.32, 0.14, 0.24), d),
+        kIdx === 0 ? chemGreenMat : chemAmberMat,
+      );
+      kitBox.position.set(4.9 + kx, 1.39, tz);
+      sciMediaGroup.add(kitBox);
+
+      const sChair = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.36, 0.44, 0.36), d),
+        chairTealMat,
+      );
+      sChair.position.set(4.9 + kx, 0.84, tz + 0.48);
+      sciMediaGroup.add(sChair);
+    });
   });
+
+  const mediaPeople = new THREE.Group();
+  addPerson(mediaPeople, 4.65, 0.62, -2.02, 0, false, true);
+  addPerson(mediaPeople, 4.15, 0.62, 0.28, Math.PI, true, false);
+  addPerson(mediaPeople, 5.65, 0.62, 1.43, Math.PI, true, false);
+  peopleGroups.push(mediaPeople);
+  sciMediaGroup.add(mediaPeople);
 
   const mediaHit = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.1, 2.9, roomDepth), d), hitboxMat);
   mediaHit.position.set(4.9, 2.05, roomCenterZ);
@@ -4043,17 +5736,65 @@ function buildBuilding2WithRooms(opts: {
   registerClickable(sciMediaGroup, 'b2_sci_media', clickables);
   g.add(sciMediaGroup);
 
-  // Front Lower Wall (with Entrance Doors + Thai Door Plaques for all 3 Floor 1 rooms)
-  const frontLowerPanel = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width, 3.15, 0.2), d),
+  // Front Lower Wall with real open doorway cutouts for all 3 Floor 1 rooms
+  buildWallWithDoorways(
+    frontLowerWallGroup,
+    width,
+    0.5,
+    3.65,
+    frontWallZ,
+    0.2,
     mats.wallCream,
+    [
+      { x: -5.8, w: 0.98, h: 2.05, baseY: 0.6 },
+      { x: -0.5, w: 0.98, h: 2.05, baseY: 0.6 },
+      { x: 3.8, w: 0.98, h: 2.05, baseY: 0.6 },
+    ],
+    d,
   );
-  frontLowerPanel.position.set(0, 2.08, frontWallZ);
-  frontLowerWallGroup.add(frontLowerPanel);
 
   addRoomDoorAndSign(frontLowerWallGroup, 'b2_library', -5.8, 0.6, frontWallZ);
   addRoomDoorAndSign(frontLowerWallGroup, 'b2_sci_lab', -0.5, 0.6, frontWallZ);
   addRoomDoorAndSign(frontLowerWallGroup, 'b2_sci_media', 3.8, 0.6, frontWallZ);
+
+  pendingEntries.push(
+    {
+      id: 'b2_library',
+      doorKey: 'b2_library',
+      localGroup: g,
+      approach: new THREE.Vector3(-6.45, 0.56, 3.05),
+      doorFront: new THREE.Vector3(-5.8, 0.56, 2.65),
+      inside: new THREE.Vector3(-6.15, 0.62, 0.78),
+      camOutside: new THREE.Vector3(-4.55, 2.2, 4.9),
+      camDoor: new THREE.Vector3(-5.7, 1.98, 2.55),
+      camInside: new THREE.Vector3(-5.65, 2.0, 1.4),
+      camInsideLook: new THREE.Vector3(-3.8, 1.55, -1.25),
+    },
+    {
+      id: 'b2_sci_lab',
+      doorKey: 'b2_sci_lab',
+      localGroup: g,
+      approach: new THREE.Vector3(-1.15, 0.56, 3.05),
+      doorFront: new THREE.Vector3(-0.5, 0.56, 2.65),
+      inside: new THREE.Vector3(-0.78, 0.62, 1.1),
+      camOutside: new THREE.Vector3(0.85, 2.2, 4.9),
+      camDoor: new THREE.Vector3(-0.4, 1.98, 2.55),
+      camInside: new THREE.Vector3(-0.45, 2.0, 1.48),
+      camInsideLook: new THREE.Vector3(0.9, 1.5, -1.25),
+    },
+    {
+      id: 'b2_sci_media',
+      doorKey: 'b2_sci_media',
+      localGroup: g,
+      approach: new THREE.Vector3(3.15, 3.05 * 0 + 0.56, 3.05),
+      doorFront: new THREE.Vector3(3.8, 0.56, 2.65),
+      inside: new THREE.Vector3(3.48, 0.62, 1.0),
+      camOutside: new THREE.Vector3(5.05, 2.2, 4.9),
+      camDoor: new THREE.Vector3(3.9, 1.98, 2.55),
+      camInside: new THREE.Vector3(3.75, 2.0, 1.5),
+      camInsideLook: new THREE.Vector3(5.05, 1.55, -1.45),
+    },
+  );
 
   [
     { wx: -3.2, id: 'b2_library' },
@@ -4097,7 +5838,7 @@ function buildBuilding2WithRooms(opts: {
     { id: 'b2_m6', cx: 2.75 },
   ];
 
-  mSpecs.forEach(({ id, cx }) => {
+  mSpecs.forEach(({ id, cx }, mIdx) => {
     const roomGroup = new THREE.Group();
     const rFloor = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(2.68, 0.08, roomDepth), d),
@@ -4107,7 +5848,7 @@ function buildBuilding2WithRooms(opts: {
     roomGroup.add(rFloor);
     addSparklingYellowLight(roomGroup, cx, 3.86, 1.85);
 
-    // Chalkboard
+    // Chalkboard + eraser + wall clock + subject poster + AC unit
     const bFrame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.05, 1.18, 0.08), d), mats.woodWarm);
     bFrame.position.set(cx, 5.25, backWallZ + 0.16);
     roomGroup.add(bFrame);
@@ -4120,34 +5861,66 @@ function buildBuilding2WithRooms(opts: {
     chalk.position.set(cx - 0.2, 5.4, backWallZ + 0.24);
     roomGroup.add(chalk);
 
-    // Teacher desk
-    const tDesk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.92, 0.68, 0.52), d), mats.woodWarm);
+    const clock = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.15, 0.15, 0.05, 12), d), mats.wallWhite);
+    clock.rotation.x = Math.PI / 2;
+    clock.position.set(cx + 0.78, 6.18, backWallZ + 0.18);
+    roomGroup.add(clock);
+
+    const acUnit = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.88, 0.24, 0.2), d), mats.wallWhite);
+    acUnit.position.set(cx - 0.45, 6.22, backWallZ + 0.22);
+    roomGroup.add(acUnit);
+
+    // Teacher desk + laptop + book stack + back locker shelf
+    const tDesk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 0.68, 0.52), d), mats.woodWarm);
     tDesk.position.set(cx - 0.68, 4.2, -1.9);
     roomGroup.add(tDesk);
 
-    // Teacher & 4 students (08:30–16:00 น.)
+    const tLaptop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.03, 0.22), d), serverDarkMat);
+    tLaptop.position.set(cx - 0.78, 4.56, -1.88);
+    roomGroup.add(tLaptop);
+
+    const tBooks = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.1, 0.2), d), bookColors[mIdx % bookColors.length]);
+    tBooks.position.set(cx - 0.36, 4.59, -1.92);
+    roomGroup.add(tBooks);
+
+    const locker = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 1.45, 0.85), d), mats.woodDark);
+    locker.position.set(cx + 1.12, 4.58, -1.45);
+    roomGroup.add(locker);
+
+    // Teacher & 6 students (3 rows x 2 columns, 08:30–16:00 น.) with notebooks & hanging backpacks
     const roomPeople = new THREE.Group();
     addPerson(roomPeople, cx + 0.25, 3.86, -2.05, 0, false, true);
 
-    [-0.58, 0.58].forEach((ox) => {
-      [-0.45, 0.85].forEach((dz) => {
-        const dTop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 0.07, 0.48), d), mats.woodWarm);
+    [-0.58, 0.58].forEach((ox, cIdx) => {
+      [-0.92, 0.02, 0.96].forEach((dz, rIdx) => {
+        const dTop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 0.07, 0.44), d), mats.woodWarm);
         dTop.position.set(cx + ox, 4.46, dz);
         roomGroup.add(dTop);
 
-        const dLeg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.66, 0.58, 0.38), d), techGreyMat);
+        const dLeg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.66, 0.58, 0.34), d), techGreyMat);
         dLeg.position.set(cx + ox, 4.15, dz);
         roomGroup.add(dLeg);
 
-        const cSeat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.05, 0.36), d), mats.woodWarm);
-        cSeat.position.set(cx + ox, 4.2, dz + 0.4);
+        const notebook = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.025, 0.18), d), mats.wallWhite);
+        notebook.position.set(cx + ox, 4.51, dz);
+        roomGroup.add(notebook);
+
+        const cSeat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.05, 0.34), d), mats.woodWarm);
+        cSeat.position.set(cx + ox, 4.2, dz + 0.38);
         roomGroup.add(cSeat);
 
         const cBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.36, 0.05), d), mats.woodWarm);
-        cBack.position.set(cx + ox, 4.38, dz + 0.56);
+        cBack.position.set(cx + ox, 4.38, dz + 0.53);
         roomGroup.add(cBack);
 
-        addPerson(roomPeople, cx + ox, 3.86, dz + 0.38, Math.PI, true, false);
+        const bag = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.24, 0.28, 0.1), d),
+          bookColors[(mIdx + cIdx + rIdx) % bookColors.length],
+        );
+        bag.position.set(cx + ox, 4.34, dz + 0.59);
+        roomGroup.add(bag);
+
+        addPerson(roomPeople, cx + ox, 3.86, dz + 0.36, Math.PI, true, false);
       });
     });
 
@@ -4171,23 +5944,28 @@ function buildBuilding2WithRooms(opts: {
   budGroup.add(budFloor);
 
   const budCarpet = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.1, 0.04, 3.6), d),
+    trackGeo(new THREE.BoxGeometry(2.2, 0.04, 3.8), d),
     floorBuddhism,
   );
   budCarpet.position.set(5.6, 3.88, -0.35);
   budGroup.add(budCarpet);
   addSparklingYellowLight(budGroup, 5.6, 3.86, 2.1);
 
-  // Multi-tiered Golden โต๊ะหมู่บูชา (Altar Tables)
-  const altarTier1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.85, 0.58, 1.15), d), mats.woodDark);
+  // Ornate Multi-Tiered Golden โต๊ะหมู่บูชา + Glowing Halo + Pair of Golden Tiered Parasols (ฉัตรทอง)
+  const altarTier1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.05, 0.58, 1.2), d), mats.woodDark);
   altarTier1.position.set(5.6, 4.18, -2.05);
   budGroup.add(altarTier1);
 
-  const altarTier2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.2, 0.42, 0.72), d), mats.thaiRoofGold);
+  const altarTier2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.35, 0.42, 0.78), d), mats.thaiRoofGold);
   altarTier2.position.set(5.6, 4.68, -2.18);
   budGroup.add(altarTier2);
 
-  // Golden พระพุทธรูป (Seated Buddha Statue + Halo)
+  // Golden Buddha Statue + Sparkling Golden Halo behind head
+  const buddhaHalo = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.46, 0.46, 0.04, 18), d), mats.sparkleLedYellow);
+  buddhaHalo.rotation.x = Math.PI / 2;
+  buddhaHalo.position.set(5.6, 5.72, -2.42);
+  budGroup.add(buddhaHalo);
+
   const buddhaBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.32, 0.38, 0.16, 12), d), mats.thaiRoofGold);
   buddhaBase.position.set(5.6, 4.97, -2.2);
   budGroup.add(buddhaBase);
@@ -4204,9 +5982,21 @@ function buildBuilding2WithRooms(opts: {
   buddhaTip.position.set(5.6, 6.06, -2.2);
   budGroup.add(buddhaTip);
 
-  // พานดอกไม้, กระถางธูป, และเทียนคู่เปลวไฟสว่าง
-  [-0.62, 0.62].forEach((ox) => {
-    // Flower offering pedestal
+  // Flanking Golden Tiered Parasols (ฉัตรทอง 3 ชั้น)
+  [-0.92, 0.92].forEach((px) => {
+    const pPole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.025, 0.035, 1.95, 8), d), mats.thaiRoofGold);
+    pPole.position.set(5.6 + px, 5.38, -2.32);
+    budGroup.add(pPole);
+
+    [5.85, 6.1, 6.32].forEach((cy, cIdx) => {
+      const tier = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.24 - cIdx * 0.05, 0.14, 10), d), mats.thaiRoofGold);
+      tier.position.set(5.6 + px, cy, -2.32);
+      budGroup.add(tier);
+    });
+  });
+
+  // พานดอกไม้, พวงมาลัย, กระถางธูป, และเทียนคู่เปลวไฟสว่าง
+  [-0.68, 0.68].forEach((ox) => {
     const phan = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.13, 0.09, 0.18, 10), d), mats.thaiRoofGold);
     phan.position.set(5.6 + ox, 4.56, -1.72);
     budGroup.add(phan);
@@ -4214,7 +6004,6 @@ function buildBuilding2WithRooms(opts: {
     flowers.position.set(5.6 + ox, 4.72, -1.72);
     budGroup.add(flowers);
 
-    // Tall candle & glowing flame
     const candle = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.035, 0.04, 0.28, 8), d), mats.sparkleLedYellow);
     candle.position.set(5.6 + ox * 0.55, 4.62, -1.62);
     budGroup.add(candle);
@@ -4223,15 +6012,27 @@ function buildBuilding2WithRooms(opts: {
     budGroup.add(flame);
   });
 
-  // Incense pot & incense sticks
-  const incensePot = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.08, 0.14, 10), d), mats.thaiRoofGold);
+  const incensePot = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.08, 0.15, 10), d), mats.thaiRoofGold);
   incensePot.position.set(5.6, 4.54, -1.62);
   budGroup.add(incensePot);
 
-  // Prayer cushions in front
-  [-0.52, 0.52].forEach((mx) => {
-    [0.05, 0.95].forEach((mz) => {
-      const matCushion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.55, 0.08, 0.55), d), mats.thaiRoofGold);
+  // Palm-Leaf Scripture Cabinet (ตู้พระไตรปิฎก) & Ceremonial Gong (ฆ้อง)
+  const scriptureCab = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 1.55, 0.68), d), mats.woodDark);
+  scriptureCab.position.set(4.52, 4.64, -1.15);
+  budGroup.add(scriptureCab);
+
+  const gongFrame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.85, 0.55), d), mats.woodDark);
+  gongFrame.position.set(6.72, 4.28, -1.2);
+  budGroup.add(gongFrame);
+  const gongDisc = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.22, 0.22, 0.06, 14), d), mats.thaiRoofGold);
+  gongDisc.rotation.z = Math.PI / 2;
+  gongDisc.position.set(6.72, 4.35, -1.2);
+  budGroup.add(gongDisc);
+
+  // 6 Meditation/Prayer Mats + Dharma Reading Stands
+  [-0.58, 0.58].forEach((mx) => {
+    [-0.2, 0.55, 1.28].forEach((mz) => {
+      const matCushion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.55, 0.07, 0.5), d), mats.thaiRoofGold);
       matCushion.position.set(5.6 + mx, 3.92, mz);
       budGroup.add(matCushion);
     });
@@ -4243,22 +6044,46 @@ function buildBuilding2WithRooms(opts: {
   registerClickable(budGroup, 'b2_buddhism', clickables);
   floor2Group.add(budGroup);
 
-  // Front Upper Wall (Doors + Thai Room Signs for ม.3, ม.4, ม.5, ม.6 & ห้องพระพุทธศาสนา)
-  const frontUpperPanel = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width, 3.22, 0.2), d),
+  // Front Upper Wall with real open doorway cutouts for ม.3, ม.4, ม.5, ม.6 & ห้องพระพุทธศาสนา
+  buildWallWithDoorways(
+    frontUpperWallGroup,
+    width,
+    3.71,
+    6.93,
+    frontWallZ,
+    0.2,
     mats.wallCream,
+    [
+      { x: -6.15, w: 0.78, h: 2.05, baseY: 3.82 },
+      { x: -3.35, w: 0.78, h: 2.05, baseY: 3.82 },
+      { x: -0.55, w: 0.78, h: 2.05, baseY: 3.82 },
+      { x: 2.25, w: 0.78, h: 2.05, baseY: 3.82 },
+      { x: 5.05, w: 0.78, h: 2.05, baseY: 3.82 },
+    ],
+    d,
   );
-  frontUpperPanel.position.set(0, 5.32, frontWallZ);
-  frontUpperWallGroup.add(frontUpperPanel);
 
   [
-    { id: 'b2_m3', dx: -6.15, wx: -4.95 },
-    { id: 'b2_m4', dx: -3.35, wx: -2.15 },
-    { id: 'b2_m5', dx: -0.55, wx: 0.65 },
-    { id: 'b2_m6', dx: 2.25, wx: 3.45 },
-    { id: 'b2_buddhism', dx: 5.05, wx: 6.25 },
-  ].forEach(({ id, dx, wx }) => {
+    { id: 'b2_m3', dx: -6.15, wx: -4.95, cx: -5.65 },
+    { id: 'b2_m4', dx: -3.35, wx: -2.15, cx: -2.85 },
+    { id: 'b2_m5', dx: -0.55, wx: 0.65, cx: -0.05 },
+    { id: 'b2_m6', dx: 2.25, wx: 3.45, cx: 2.75 },
+    { id: 'b2_buddhism', dx: 5.05, wx: 6.25, cx: 5.6 },
+  ].forEach(({ id, dx, wx, cx }) => {
     addRoomDoorAndSign(frontUpperWallGroup, id, dx, 3.82, frontWallZ, true);
+
+    pendingEntries.push({
+      id,
+      doorKey: id,
+      localGroup: g,
+      approach: new THREE.Vector3(dx - 0.55, 3.74, 2.72),
+      doorFront: new THREE.Vector3(dx, 3.74, 2.55),
+      inside: new THREE.Vector3(cx - 0.08, 3.86, 1.56),
+      camOutside: new THREE.Vector3(dx + 1.0, 5.22, 3.22),
+      camDoor: new THREE.Vector3(dx, 5.15, 2.15),
+      camInside: new THREE.Vector3(dx + 0.12, 5.22, 1.55),
+      camInsideLook: new THREE.Vector3(cx, 4.92, -1.85),
+    });
 
     const wGroup = new THREE.Group();
     const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 1.24, 0.22), d), mats.wallWhite);
@@ -4268,18 +6093,6 @@ function buildBuilding2WithRooms(opts: {
     wGroup.add(frame, pane);
     registerClickable(wGroup, id, clickables);
     frontUpperWallGroup.add(wGroup);
-  });
-
-  // Bright warm-yellow sparkling interior lighting inside Building 2 rooms (always vibrant!)
-  [
-    [-4.3, 2.9],
-    [2.6, 2.9],
-    [-2.8, 6.0],
-    [3.8, 6.0],
-  ].forEach(([lx, ly]) => {
-    const roomLight = new THREE.PointLight(0xffe066, 2.8, 11, 1.4);
-    roomLight.position.set(lx, ly, roomCenterZ + 0.2);
-    g.add(roomLight);
   });
 
   enableShadows(g);
@@ -4312,6 +6125,9 @@ function buildSimpleBuilding(opts: {
   addPointLight: boolean;
   rotateY?: number;
   style?: 'infirmary' | 'music' | 'storage' | 'compost' | 'home_ec' | 'workshop' | 'water' | 'restroom';
+  roomId?: string;
+  doorAnimators?: Record<string, DoorAnimator>;
+  pendingEntries?: PendingRoomEntry[];
 }): THREE.Group {
   const {
     x,
@@ -4328,6 +6144,9 @@ function buildSimpleBuilding(opts: {
     addPointLight,
     rotateY = 0,
     style = 'storage',
+    roomId,
+    doorAnimators,
+    pendingEntries,
   } = opts;
 
   const g = new THREE.Group();
@@ -4341,56 +6160,206 @@ function buildSimpleBuilding(opts: {
   plinth.position.y = 0.2;
   g.add(plinth);
 
-  const body = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width, height, depth), d),
-    wallMat,
-  );
-  body.position.y = 0.4 + height / 2;
-  g.add(body);
+  const isSeeThrough = style === 'infirmary' || style === 'music';
+  const clearGlassMat = isSeeThrough
+    ? new THREE.MeshPhysicalMaterial({
+        color: 0xe0f2fe,
+        roughness: 0.08,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 0.16,
+        depthWrite: false,
+      })
+    : null;
+  if (clearGlassMat) d.materials.push(clearGlassMat);
 
-  // Green-white school baseboard trim
-  const trim = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(width + 0.1, 0.28, depth + 0.1), d),
-    mats.fenceGreen,
-  );
-  trim.position.y = 0.54;
-  g.add(trim);
-
-  // Windows with white frames & sunshades
-  for (let i = 0; i < windowsCount; i++) {
-    const wx =
-      windowsCount === 1
-        ? 0
-        : -width / 2 + 1.5 + (i / (windowsCount - 1)) * (width - 3.0);
-
-    const frameF = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.48, 1.24, 0.12), d),
+  if (isSeeThrough && clearGlassMat) {
+    // Hollow shell with panoramic clear viewing glass so full interior is clearly visible
+    const wallT = 0.16;
+    const innerFloor = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width - 0.3, 0.04, depth - 0.3), d),
       mats.wallWhite,
     );
-    frameF.position.set(wx, 0.4 + height * 0.58, depth / 2 + 0.02);
-    g.add(frameF);
+    innerFloor.position.y = 0.42;
+    g.add(innerFloor);
 
-    const wf = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.28, 1.06, 0.14), d),
-      mats.windowMat,
+    const backWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width, height, wallT), d),
+      wallMat,
     );
-    wf.position.set(wx, 0.4 + height * 0.58, depth / 2 + 0.04);
-    g.add(wf);
+    backWall.position.set(0, 0.4 + height / 2, -depth / 2 + wallT / 2);
+    g.add(backWall);
 
-    const shadeF = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.56, 0.12, 0.36), d),
-      roofMat,
-    );
-    shadeF.position.set(wx, 0.4 + height * 0.58 + 0.66, depth / 2 + 0.18);
-    g.add(shadeF);
+    [-width / 2 + wallT / 2, width / 2 - wallT / 2].forEach((sx) => {
+      const lowSide = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(wallT, 0.65, depth), d),
+        wallMat,
+      );
+      lowSide.position.set(sx, 0.4 + 0.325, 0);
+      const topSide = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(wallT, 0.55, depth), d),
+        wallMat,
+      );
+      topSide.position.set(sx, 0.4 + height - 0.275, 0);
+      const sideGlass = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.05, height - 1.2, depth - 0.8), d),
+        clearGlassMat,
+      );
+      sideGlass.position.set(sx, 0.4 + 0.65 + (height - 1.2) / 2, 0);
+      g.add(lowSide, topSide, sideGlass);
 
-    const wb = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.28, 1.06, 0.12), d),
-      mats.windowMat,
+      [-depth / 2 + 0.25, depth / 2 - 0.25].forEach((cz) => {
+        const post = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(wallT + 0.04, height, 0.45), d),
+          wallMat,
+        );
+        post.position.set(sx, 0.4 + height / 2, cz);
+        g.add(post);
+      });
+    });
+
+    const frontZ = depth / 2 - wallT / 2;
+    buildWallWithDoorways(
+      g,
+      width,
+      0.4,
+      0.4 + height,
+      frontZ,
+      wallT,
+      wallMat,
+      [{ x: 0, w: 1.18, h: 2.08, baseY: 0.4 }],
+      d,
     );
-    wb.position.set(wx, 0.4 + height * 0.58, -depth / 2 - 0.03);
-    g.add(wb);
+    // Keep wide upper viewing panes clear on both sides of the doorway
+    [-width * 0.28, width * 0.28].forEach((wx) => {
+      const fGlass = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(Math.max(0.8, width * 0.3), height - 1.25, 0.05), d),
+        clearGlassMat,
+      );
+      fGlass.position.set(wx, 0.4 + 0.65 + (height - 1.25) / 2, frontZ + 0.05);
+      g.add(fGlass);
+    });
+
+    // Interior warm yellow ceiling lights
+    [-width * 0.24, width * 0.24].forEach((lx) => {
+      const cLamp = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.5, 0.08, 0.26), d),
+        mats.sparkleLedYellow,
+      );
+      cLamp.position.set(lx, 0.4 + height - 0.12, 0);
+      g.add(cLamp);
+    });
+    addNightPointLight(g, 0, 2.75, 0, 0xfff3c4, 15, 11, nightRefs);
+  } else {
+    // Hollow perimeter walls so EVERY simple building can be walked into through its real doorway
+    const wallT = 0.16;
+    const innerFloor = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width - 0.28, 0.05, depth - 0.28), d),
+      mats.wallWhite,
+    );
+    innerFloor.position.y = 0.42;
+    g.add(innerFloor);
+
+    const backWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width, height, wallT), d),
+      wallMat,
+    );
+    backWall.position.set(0, 0.4 + height / 2, -depth / 2 + wallT / 2);
+    g.add(backWall);
+
+    [-width / 2 + wallT / 2, width / 2 - wallT / 2].forEach((sx) => {
+      const sideWall = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(wallT, height, depth), d),
+        wallMat,
+      );
+      sideWall.position.set(sx, 0.4 + height / 2, 0);
+      g.add(sideWall);
+    });
+
+    const frontZ = depth / 2 - wallT / 2;
+    buildWallWithDoorways(
+      g,
+      width,
+      0.4,
+      0.4 + height,
+      frontZ,
+      wallT,
+      wallMat,
+      [{ x: 0, w: 1.18, h: 2.08, baseY: 0.4 }],
+      d,
+    );
+
+    // Sparkling interior ceiling light bar + warm always-on point light
+    const cLamp = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(Math.min(2.2, width * 0.45), 0.08, 0.24), d),
+      mats.sparkleLedYellow,
+    );
+    cLamp.position.set(0, 0.4 + height - 0.12, 0);
+    g.add(cLamp);
+
+    // Windows with white frames & sunshades (keep clear of center doorway!)
+    for (let i = 0; i < windowsCount; i++) {
+      const wx =
+        windowsCount === 1
+          ? 0
+          : -width / 2 + 1.5 + (i / (windowsCount - 1)) * (width - 3.0);
+
+      if (style !== 'workshop' && Math.abs(wx) > 1.38) {
+        const frameF = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(1.48, 1.24, 0.12), d),
+          mats.wallWhite,
+        );
+        frameF.position.set(wx, 0.4 + height * 0.58, depth / 2 + 0.02);
+        g.add(frameF);
+
+        const wf = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(1.28, 1.06, 0.14), d),
+          mats.windowMat,
+        );
+        wf.position.set(wx, 0.4 + height * 0.58, depth / 2 + 0.04);
+        g.add(wf);
+
+        const shadeF = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(1.56, 0.12, 0.36), d),
+          roofMat,
+        );
+        shadeF.position.set(wx, 0.4 + height * 0.58 + 0.66, depth / 2 + 0.18);
+        g.add(shadeF);
+      }
+
+      const wb = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.28, 1.06, 0.12), d),
+        mats.windowMat,
+      );
+      wb.position.set(wx, 0.4 + height * 0.58, -depth / 2 - 0.03);
+      g.add(wb);
+    }
   }
+
+  // Green-white school baseboard trim (split around the front doorway so threshold is open)
+  const trimBack = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(width + 0.1, 0.28, 0.24), d),
+    mats.fenceGreen,
+  );
+  trimBack.position.set(0, 0.54, -depth / 2);
+  g.add(trimBack);
+  [-width / 2, width / 2].forEach((sx) => {
+    const trimSide = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.24, 0.28, depth + 0.1), d),
+      mats.fenceGreen,
+    );
+    trimSide.position.set(sx, 0.54, 0);
+    g.add(trimSide);
+  });
+  const fSegW = Math.max(0.2, width / 2 - 0.65);
+  [-width / 2 + fSegW / 2, width / 2 - fSegW / 2].forEach((fx) => {
+    const trimFront = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(fSegW, 0.28, 0.24), d),
+      mats.fenceGreen,
+    );
+    trimFront.position.set(fx, 0.54, depth / 2);
+    g.add(trimFront);
+  });
 
   // White roof fascia
   const fascia = new THREE.Mesh(
@@ -4404,7 +6373,73 @@ function buildSimpleBuilding(opts: {
   roof.position.y = 0.4 + height + 0.12;
   g.add(roof);
 
-  // Style-specific architectural highlights!
+  // Shared name plaque above front door/fascia matching style
+  const styleSignMat = mats.roomDoorSigns[style];
+  if (styleSignMat) {
+    const plaque = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.25, 0.62, 0.1), d),
+      styleSignMat,
+    );
+    plaque.position.set(0, 0.4 + height - 0.12, depth / 2 + 0.16);
+    g.add(plaque);
+  }
+
+  // Hollow 3-piece door frame & hinged outward-swinging front door for ALL simple buildings
+  const doorJambL = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.1, 2.12, 0.22), d),
+    mats.wallWhite,
+  );
+  doorJambL.position.set(-0.64, 1.46, depth / 2 - 0.02);
+  const doorJambR = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.1, 2.12, 0.22), d),
+    mats.wallWhite,
+  );
+  doorJambR.position.set(0.64, 1.46, depth / 2 - 0.02);
+  const doorLintel = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.38, 0.1, 0.22), d),
+    mats.wallWhite,
+  );
+  doorLintel.position.set(0, 2.5, depth / 2 - 0.02);
+  g.add(doorJambL, doorJambR, doorLintel);
+
+  const doorPivot = new THREE.Group();
+  doorPivot.position.set(-0.58, 1.43, depth / 2 + 0.04);
+  const doorPanel = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.16, 2.02, 0.08), d),
+    style === 'compost' ? mats.fenceGreen : mats.woodWarm,
+  );
+  doorPanel.position.set(0.58, 0, 0);
+  const doorHandle = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(0.05, 8, 6), d),
+    mats.thaiRoofGold,
+  );
+  doorHandle.position.set(0.98, -0.06, 0.065);
+  doorPivot.add(doorPanel, doorHandle);
+  g.add(doorPivot);
+
+  if (roomId && doorAnimators) {
+    doorAnimators[roomId] = {
+      pivots: [{ pivot: doorPivot, closedAngle: 0, openAngle: -1.72 }],
+      currentOpen: 0,
+      targetOpen: 0,
+    };
+  }
+  if (roomId && pendingEntries) {
+    pendingEntries.push({
+      id: roomId,
+      doorKey: roomId,
+      localGroup: g,
+      approach: new THREE.Vector3(-0.75, 0.06, depth / 2 + 2.55),
+      doorFront: new THREE.Vector3(0, 0.06, depth / 2 + 0.92),
+      inside: new THREE.Vector3(-0.42, 0.44, Math.min(0.85, depth / 2 - 1.35)),
+      camOutside: new THREE.Vector3(1.1, 2.2, depth / 2 + 4.35),
+      camDoor: new THREE.Vector3(0.14, 1.9, depth / 2 + 0.5),
+      camInside: new THREE.Vector3(0.28, 1.88, Math.max(0.7, depth / 2 - 0.85)),
+      camInsideLook: new THREE.Vector3(0, 1.32, -depth * 0.28),
+    });
+  }
+
+  // Style-specific architectural highlights & full thematic equipment!
   if (style === 'infirmary') {
     const porch = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(3.8, 0.22, 1.6), d),
@@ -4443,25 +6478,343 @@ function buildSimpleBuilding(opts: {
     );
     crossH.position.set(0, 4.15, depth / 2 + 0.4);
     g.add(crossH);
+
+    // Front porch patient waiting bench + wall first-aid medicine cabinet
+    const waitBench = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.1, 0.14, 0.48), d),
+      mats.blueRoof,
+    );
+    waitBench.position.set(-2.9, 0.82, depth / 2 + 0.72);
+    g.add(waitBench);
+    [-3.75, -2.05].forEach((lx) => {
+      const leg = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.12, 0.42, 0.42), d),
+        mats.metalPole,
+      );
+      leg.position.set(lx, 0.56, depth / 2 + 0.72);
+      g.add(leg);
+    });
+
+    const medCabinet = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.75, 0.92, 0.22), d),
+      mats.wallWhite,
+    );
+    medCabinet.position.set(-1.35, 1.88, depth / 2 + 0.11);
+    g.add(medCabinet);
+    const cabCrossV = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.12, 0.36, 0.04), d),
+      mats.redCrossMat,
+    );
+    cabCrossV.position.set(-1.35, 1.9, depth / 2 + 0.23);
+    g.add(cabCrossV);
+    const cabCrossH = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.36, 0.12, 0.04), d),
+      mats.redCrossMat,
+    );
+    cabCrossH.position.set(-1.35, 1.9, depth / 2 + 0.23);
+    g.add(cabCrossH);
+
+    // Wheelchair parked neatly by the right side of the porch
+    const chairSeat = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.62, 0.1, 0.56), d),
+      mats.blueRoofDark,
+    );
+    chairSeat.position.set(2.3, 0.86, depth / 2 + 0.82);
+    g.add(chairSeat);
+    const chairBack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.62, 0.62, 0.1), d),
+      mats.blueRoofDark,
+    );
+    chairBack.position.set(2.3, 1.18, depth / 2 + 0.56);
+    g.add(chairBack);
+    [-0.36, 0.36].forEach((wx) => {
+      const wheel = new THREE.Mesh(
+        trackGeo(new THREE.TorusGeometry(0.34, 0.045, 6, 14), d),
+        mats.tireDark,
+      );
+      wheel.rotation.y = Math.PI / 2;
+      wheel.position.set(2.3 + wx, 0.74, depth / 2 + 0.8);
+      g.add(wheel);
+    });
+
+    // Medical height/weight scale beside doorway
+    const scaleBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.46, 0.1, 0.46), d),
+      mats.metalPole,
+    );
+    scaleBase.position.set(1.25, 0.45, depth / 2 + 0.58);
+    g.add(scaleBase);
+    const scaleRod = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.03, 0.03, 1.75, 6), d),
+      mats.metalPole,
+    );
+    scaleRod.position.set(1.25, 1.32, depth / 2 + 0.42);
+    g.add(scaleRod);
+    const scaleArm = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.32, 0.08, 0.2), d),
+      mats.wallWhite,
+    );
+    scaleArm.position.set(1.25, 2.15, depth / 2 + 0.5);
+    g.add(scaleArm);
+
+    // ------------------------------------------------------------------------
+    // INFIRMARY INTERIOR: 3 Hospital Recovery Beds + IV Drip Stands + First-Aid Kit & Oxygen Tank
+    // ------------------------------------------------------------------------
+    const blanketMat = new THREE.MeshStandardMaterial({ color: 0x34d399, roughness: 0.72 });
+    const curtainMat = new THREE.MeshStandardMaterial({
+      color: 0xbae6fd,
+      roughness: 0.65,
+      transparent: true,
+      opacity: 0.82,
+    });
+    const oxygenGreenMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.35 });
+    const firstAidCaseMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35 });
+    d.materials.push(blanketMat, curtainMat, oxygenGreenMat, firstAidCaseMat);
+
+    // 3 Hospital Recovery Beds inside along back wall
+    [-4.1, -1.9, 0.3].forEach((bx) => {
+      const bedFrame = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.18, 0.26, 2.15), d),
+        mats.metalPole,
+      );
+      bedFrame.position.set(bx, 0.68, -1.25);
+      const mattress = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.08, 0.18, 2.02), d),
+        mats.wallWhite,
+      );
+      mattress.position.set(bx, 0.9, -1.25);
+      const blanket = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.1, 0.06, 1.32), d),
+        blanketMat,
+      );
+      blanket.position.set(bx, 0.98, -0.88);
+      const pillow = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.68, 0.12, 0.36), d),
+        mats.wallCream,
+      );
+      pillow.position.set(bx, 1.04, -1.98);
+      const headboard = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.16, 0.62, 0.08), d),
+        mats.metalPole,
+      );
+      headboard.position.set(bx, 0.98, -2.32);
+
+      // Hanging chrome IV drip stand beside bed
+      const ivPole = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.75, 8), d),
+        mats.metalPole,
+      );
+      ivPole.position.set(bx + 0.72, 1.3, -1.9);
+      const ivBag = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.14, 0.24, 0.08), d),
+        curtainMat,
+      );
+      ivBag.position.set(bx + 0.72, 2.02, -1.78);
+
+      g.add(bedFrame, mattress, blanket, pillow, headboard, ivPole, ivBag);
+    });
+
+    // Privacy curtain dividers between beds
+    [-3.0, -0.8].forEach((cx) => {
+      const curtain = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.04, 1.65, 1.95), d),
+        curtainMat,
+      );
+      curtain.position.set(cx, 1.52, -1.25);
+      g.add(curtain);
+    });
+
+    // Nurse First-Aid Treatment Desk + Open First-Aid Kit + Antiseptic Bottles + Stretcher + Oxygen Tank
+    const nurseDesk = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.15, 0.78, 0.95), d),
+      mats.wallWhite,
+    );
+    nurseDesk.position.set(3.25, 0.82, 0.65);
+    g.add(nurseDesk);
+
+    // First-Aid Kit box (กล่องปฐมพยาบาลกากบาทแดง) on desk
+    const aidBox = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.54, 0.28, 0.36), d),
+      firstAidCaseMat,
+    );
+    aidBox.position.set(2.85, 1.35, 0.68);
+    const aidCrossV = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.18, 0.04), d),
+      mats.redCrossMat,
+    );
+    aidCrossV.position.set(2.85, 1.35, 0.87);
+    const aidCrossH = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.18, 0.08, 0.04), d),
+      mats.redCrossMat,
+    );
+    aidCrossH.position.set(2.85, 1.35, 0.87);
+    g.add(aidBox, aidCrossV, aidCrossH);
+
+    // Gauze rolls & medicine bottles beside first-aid box
+    [
+      [3.38, 0.16, mats.wallWhite],
+      [3.62, 0.22, mats.blueRoof],
+      [3.84, 0.2, mats.carRed],
+    ].forEach(([mx, mh, mMat]) => {
+      const bottle = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.06, 0.06, mh as number, 8), d),
+        mMat as THREE.Material,
+      );
+      bottle.position.set(mx as number, 1.22 + (mh as number) / 2, 0.68);
+      g.add(bottle);
+    });
+
+    // Tall Medicine Storage Cabinet against back-right wall
+    const tallMedCab = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.55, 2.05, 0.55), d),
+      mats.wallWhite,
+    );
+    tallMedCab.position.set(3.45, 1.45, -2.25);
+    g.add(tallMedCab);
+
+    // Green Medical Oxygen Tank + Stretcher against East wall
+    const oxyTank = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.16, 0.16, 1.25, 12), d),
+      oxygenGreenMat,
+    );
+    oxyTank.position.set(4.85, 1.05, -1.65);
+    const stretcher = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.68, 0.14, 1.95), d),
+      mats.blueRoof,
+    );
+    stretcher.position.set(4.65, 0.55, 0.25);
+    g.add(oxyTank, stretcher);
   } else if (style === 'workshop') {
-    // Wide industrial rolling shutter bays + safety trim
-    [-3.2, 3.2].forEach((bx) => {
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      roughness: 0.35,
+      metalness: 0.7,
+    });
+    const coneMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.45 });
+    d.materials.push(steelMat, coneMat);
+
+    // Flanking industrial rolling shutter bays + safety trim (center kept clear for doorway)
+    [-3.45, 3.45].forEach((bx) => {
       const shutter = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(3.4, 2.3, 0.16), d),
+        trackGeo(new THREE.BoxGeometry(3.2, 2.3, 0.16), d),
         mats.concreteBase,
       );
       shutter.position.set(bx, 1.55, depth / 2 + 0.05);
       g.add(shutter);
 
       const canopy = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(3.7, 0.16, 0.9), d),
+        trackGeo(new THREE.BoxGeometry(3.5, 0.16, 0.9), d),
         mats.thaiRoofGold,
       );
       canopy.position.set(bx, 2.85, depth / 2 + 0.42);
       g.add(canopy);
     });
+
+    // Red rolling tool cabinet + drill press + heavy workbench shifted left to clear entrance
+    const toolCab = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.15, 1.15, 0.62), d),
+      mats.carRed,
+    );
+    toolCab.position.set(-4.35, 0.98, depth / 2 + 0.72);
+    g.add(toolCab);
+
+    const benchTop = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.1, 0.14, 0.85), d),
+      mats.woodWarm,
+    );
+    benchTop.position.set(-1.95, 1.18, depth / 2 + 0.78);
+    g.add(benchTop);
+    [-2.85, -1.05].forEach((lx) => {
+      const bLeg = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.12, 0.74, 0.72), d),
+        mats.woodDark,
+      );
+      bLeg.position.set(lx, 0.76, depth / 2 + 0.78);
+      g.add(bLeg);
+    });
+    const vise = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.28, 0.24, 0.34), d),
+      mats.blueRoofDark,
+    );
+    vise.position.set(-1.25, 1.36, depth / 2 + 1.05);
+    g.add(vise);
+
+    // Interior workshop machinery: long lathe bench, tool pegboard, welding cart & steel rack
+    const inBench = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(3.4, 0.88, 0.95), d),
+      mats.woodWarm,
+    );
+    inBench.position.set(-2.6, 0.88, -1.65);
+    const inVise = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.36, 0.32, 0.4), d),
+      steelMat,
+    );
+    inVise.position.set(-1.6, 1.48, -1.65);
+    const inPeg = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.8, 1.2, 0.08), d),
+      mats.carRed,
+    );
+    inPeg.position.set(-2.6, 2.05, -depth / 2 + 0.22);
+    const inDrill = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.14, 0.2, 1.65, 10), d),
+      steelMat,
+    );
+    inDrill.position.set(2.35, 1.25, -1.85);
+    const inRack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.2, 1.5, 0.65), d),
+      steelMat,
+    );
+    inRack.position.set(3.8, 1.18, -0.4);
+    g.add(inBench, inVise, inPeg, inDrill, inRack);
+
+    // Standing blue drill press
+    const drillCol = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.08, 0.1, 1.55, 8), d),
+      steelMat,
+    );
+    drillCol.position.set(2.3, 1.18, depth / 2 + 0.72);
+    g.add(drillCol);
+    const drillHead = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.42, 0.38, 0.56), d),
+      mats.blueRoof,
+    );
+    drillHead.position.set(2.3, 1.98, depth / 2 + 0.82);
+    g.add(drillHead);
+
+    // Steel pipe & lumber rack on right bay
+    const pipeRack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.75, 0.95, 0.55), d),
+      steelMat,
+    );
+    pipeRack.position.set(4.1, 0.88, depth / 2 + 0.72);
+    g.add(pipeRack);
+    [-0.12, 0.12].forEach((py) => {
+      const timber = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(2.15, 0.12, 0.18), d),
+        mats.woodWarm,
+      );
+      timber.position.set(4.1, 1.42 + py, depth / 2 + 0.72);
+      g.add(timber);
+    });
+
+    // Orange safety cones flanking bays
+    [-5.3, 5.3].forEach((cx) => {
+      const cone = new THREE.Mesh(
+        trackGeo(new THREE.ConeGeometry(0.2, 0.55, 8), d),
+        coneMat,
+      );
+      cone.position.set(cx, 0.67, depth / 2 + 1.1);
+      g.add(cone);
+    });
   } else if (style === 'water') {
-    // Twin blue water storage tanks on concrete pad beside water house
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0xdbeafe,
+      roughness: 0.25,
+      metalness: 0.75,
+    });
+    d.materials.push(steelMat);
+
+    // Twin blue water storage tanks on concrete pad beside water house + filtration manifold
     [-1.1, 1.1].forEach((tx) => {
       const tank = new THREE.Mesh(
         trackGeo(new THREE.CylinderGeometry(0.75, 0.78, 2.1, 10), d),
@@ -4477,24 +6830,513 @@ function buildSimpleBuilding(opts: {
       lid.position.set(tx, 2.55, -depth / 2 - 1.15);
       g.add(lid);
     });
+
+    // Interior filtration station: twin stainless cylinders, pump & blue piping
+    [-0.95, 0.95].forEach((ix) => {
+      const inTank = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 1.65, 12), d),
+        steelMat,
+      );
+      inTank.position.set(ix, 1.25, -1.35);
+      g.add(inTank);
+    });
+    const inPump = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.95, 0.58, 0.62), d),
+      mats.blueRoofDark,
+    );
+    inPump.position.set(0, 0.72, -1.45);
+    const inPipe = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 2.0, 8), d),
+      mats.blueRoof,
+    );
+    inPipe.rotation.z = Math.PI / 2;
+    inPipe.position.set(0, 1.85, -1.35);
+    g.add(inPump, inPipe);
+
+    // Connecting manifold pipe + stainless filter cylinder + front student drinking tap bar (shifted left)
+    const manifold = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 2.4, 8), d),
+      mats.wallWhite,
+    );
+    manifold.rotation.z = Math.PI / 2;
+    manifold.position.set(0, 0.9, -depth / 2 - 0.35);
+    g.add(manifold);
+
+    const filterCol = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.26, 0.26, 1.5, 10), d),
+      steelMat,
+    );
+    filterCol.position.set(1.55, 1.15, depth / 2 + 0.52);
+    g.add(filterCol);
+
+    const tapBar = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.4, 0.88, 0.48), d),
+      steelMat,
+    );
+    tapBar.position.set(-1.5, 0.84, depth / 2 + 0.55);
+    g.add(tapBar);
+    [-1.95, -1.65, -1.35, -1.05].forEach((tx) => {
+      const tap = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.06, 0.1, 0.14), d),
+        mats.blueRoof,
+      );
+      tap.position.set(tx, 1.32, depth / 2 + 0.74);
+      g.add(tap);
+    });
   } else if (style === 'music') {
-    // Decorative golden treble-clef/music emblem on front roof fascia
-    const note = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(0.32, 8, 8), d),
+    const drumGoldMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.25,
+      metalness: 0.75,
+    });
+    const blackGearMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 });
+    d.materials.push(drumGoldMat, blackGearMat);
+
+    // Decorative golden music notes above fascia
+    [-0.45, 0.45].forEach((nx) => {
+      const note = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(0.26, 8, 8), d),
+        mats.thaiRoofGold,
+      );
+      note.position.set(nx, 0.4 + height + 0.42, depth / 2 + 0.42);
+      g.add(note);
+    });
+
+    // Speaker monitor boxes flanking doorway
+    [-1.25, 1.25].forEach((sx) => {
+      const spk = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.56, 0.96, 0.46), d),
+        blackGearMat,
+      );
+      spk.position.set(sx, 0.88, depth / 2 + 0.52);
+      g.add(spk);
+      const woofer = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.18, 0.18, 0.06, 10), d),
+        mats.concreteBase,
+      );
+      woofer.rotation.x = Math.PI / 2;
+      woofer.position.set(sx, 0.78, depth / 2 + 0.75);
+      g.add(woofer);
+    });
+
+    // Drum kit (bass drum, snare, brass crash cymbal) on left front deck
+    const bassDrum = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 0.48, 12), d),
+      mats.carRed,
+    );
+    bassDrum.rotation.x = Math.PI / 2;
+    bassDrum.position.set(-2.45, 0.84, depth / 2 + 0.72);
+    g.add(bassDrum);
+
+    const snare = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.22, 0.22, 0.16, 10), d),
+      mats.wallWhite,
+    );
+    snare.position.set(-2.95, 1.05, depth / 2 + 0.68);
+    g.add(snare);
+
+    const cymbal = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.32, 0.34, 0.03, 12), d),
+      drumGoldMat,
+    );
+    cymbal.position.set(-2.05, 1.48, depth / 2 + 0.68);
+    g.add(cymbal);
+
+    // Electronic keyboard on X-stand + acoustic guitar on stand + music stand (right deck)
+    const kbBody = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.25, 0.1, 0.38), d),
+      blackGearMat,
+    );
+    kbBody.position.set(2.45, 1.12, depth / 2 + 0.65);
+    g.add(kbBody);
+    const kbKeys = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.1, 0.05, 0.16), d),
+      mats.wallWhite,
+    );
+    kbKeys.position.set(2.45, 1.18, depth / 2 + 0.73);
+    g.add(kbKeys);
+    const kbStand = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.8, 0.72, 0.1), d),
+      mats.metalPole,
+    );
+    kbStand.position.set(2.45, 0.75, depth / 2 + 0.65);
+    g.add(kbStand);
+
+    const guitarBody = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.22, 0.26, 0.12, 10), d),
+      mats.woodWarm,
+    );
+    guitarBody.rotation.x = Math.PI / 2 - 0.18;
+    guitarBody.position.set(1.85, 0.85, depth / 2 + 0.92);
+    g.add(guitarBody);
+    const guitarNeck = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.62, 0.06), d),
+      mats.woodDark,
+    );
+    guitarNeck.rotation.x = -0.18;
+    guitarNeck.position.set(1.85, 1.32, depth / 2 + 0.84);
+    g.add(guitarNeck);
+
+    // Electric Guitar + Brass Saxophone + Vocal Mic Stand + Music Stand + Thai Ranat Ek & Klong Yao!
+    const elecBody = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.34, 0.46, 0.07), d),
+      mats.carRed,
+    );
+    elecBody.position.set(3.15, 0.92, depth / 2 + 0.72);
+    const elecNeck = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.06, 0.58, 0.05), d),
+      mats.woodWarm,
+    );
+    elecNeck.position.set(3.15, 1.38, depth / 2 + 0.72);
+    g.add(elecBody, elecNeck);
+
+    // Thai Ranat Ek (ระนาดเอก) on front-left porch
+    const ranatBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.18, 0.22, 0.36), d),
+      mats.woodDark,
+    );
+    ranatBase.position.set(-2.35, 0.86, depth / 2 + 1.28);
+    const ranatBars = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.06, 0.06, 0.28), d),
       mats.thaiRoofGold,
     );
-    note.position.set(0, 0.4 + height + 0.45, depth / 2 + 0.45);
-    g.add(note);
-  } else if (style === 'compost') {
-    // Wooden slat vents
-    [-2.5, 0, 2.5].forEach((vx) => {
-      const slat = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(1.6, 0.9, 0.16), d),
+    ranatBars.position.set(-2.35, 0.99, depth / 2 + 1.28);
+    g.add(ranatBase, ranatBars);
+
+    // Thai Long Drum (กลองยาว) + Saxophone on stand
+    const klongYao = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.18, 0.1, 0.76, 12), d),
+      mats.woodWarm,
+    );
+    klongYao.rotation.z = 0.22;
+    klongYao.position.set(-3.28, 0.84, depth / 2 + 1.22);
+    const saxHorn = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.11, 0.04, 0.65, 10), d),
+      drumGoldMat,
+    );
+    saxHorn.position.set(2.95, 1.02, depth / 2 + 1.22);
+    g.add(klongYao, saxHorn);
+
+    // Vocal Microphone Stand + Music Sheet Stand flanking doorway so outward swing is clear
+    const micPole = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.45, 8), d),
+      mats.metalPole,
+    );
+    micPole.position.set(-1.05, 1.12, depth / 2 + 1.45);
+    const micHead = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.06, 8, 8), d),
+      blackGearMat,
+    );
+    micHead.position.set(-1.05, 1.86, depth / 2 + 1.45);
+    g.add(micPole, micHead);
+
+    const sheetStand = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.15, 8), d),
+      mats.metalPole,
+    );
+    sheetStand.position.set(1.05, 0.98, depth / 2 + 1.45);
+    const sheetBoard = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.46, 0.32, 0.04), d),
+      mats.wallWhite,
+    );
+    sheetBoard.rotation.x = -0.4;
+    sheetBoard.position.set(1.05, 1.56, depth / 2 + 1.45);
+    g.add(sheetStand, sheetBoard);
+
+    // ------------------------------------------------------------------------
+    // MUSIC ROOM INTERIOR: Upright Piano, Twin Congas, Cello & Mixing Console
+    // ------------------------------------------------------------------------
+    const pianoBody = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.65, 1.28, 0.68), d),
+      mats.woodDark,
+    );
+    pianoBody.position.set(-2.1, 1.06, -1.95);
+    const pianoKeys = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.45, 0.08, 0.32), d),
+      mats.wallWhite,
+    );
+    pianoKeys.position.set(-2.1, 1.18, -1.52);
+    const pianoBench = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.95, 0.48, 0.42), d),
+      mats.woodDark,
+    );
+    pianoBench.position.set(-2.1, 0.66, -0.95);
+    g.add(pianoBody, pianoKeys, pianoBench);
+
+    // Twin Conga Drums inside right
+    [1.65, 2.15].forEach((cx, cIdx) => {
+      const conga = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.2, 0.14, 0.85, 12), d),
+        cIdx === 0 ? mats.carRed : mats.woodWarm,
+      );
+      conga.position.set(cx, 0.84, -0.95);
+      const congaHead = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.21, 0.21, 0.04, 12), d),
+        mats.wallCream,
+      );
+      congaHead.position.set(cx, 1.28, -0.95);
+      g.add(conga, congaHead);
+    });
+
+    // Audio Mixing Console + Cello inside back-right
+    const mixDesk = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.45, 0.85, 0.72), d),
+      blackGearMat,
+    );
+    mixDesk.position.set(2.05, 0.84, -2.1);
+    const celloBody = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.26, 0.32, 0.78, 10), d),
+      mats.woodWarm,
+    );
+    celloBody.position.set(0.25, 1.05, -2.15);
+    g.add(mixDesk, celloBody);
+  } else if (style === 'storage') {
+    const crateBlueMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.5 });
+    const crateOrangeMat = new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.5 });
+    const rackMetalMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.4,
+      metalness: 0.6,
+    });
+    d.materials.push(crateBlueMat, crateOrangeMat, rackMetalMat);
+
+    // Heavy-duty metal shelving rack with stacked colorful crates & cardboard boxes
+    [-2.5, -1.5].forEach((rx) => {
+      const post = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.08, 1.65, 0.55), d),
+        rackMetalMat,
+      );
+      post.position.set(rx, 1.22, depth / 2 + 0.48);
+      g.add(post);
+    });
+    [0.85, 1.4, 1.95].forEach((sy) => {
+      const shelf = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.25, 0.06, 0.58), d),
+        rackMetalMat,
+      );
+      shelf.position.set(-2.0, sy, depth / 2 + 0.48);
+      g.add(shelf);
+    });
+    const crate1 = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.48, 0.34, 0.42), d),
+      crateBlueMat,
+    );
+    crate1.position.set(-2.22, 1.05, depth / 2 + 0.48);
+    g.add(crate1);
+    const crate2 = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.48, 0.34, 0.42), d),
+      crateOrangeMat,
+    );
+    crate2.position.set(-1.72, 1.05, depth / 2 + 0.48);
+    g.add(crate2);
+    const cardboard = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.56, 0.42, 0.44), d),
+      mats.woodWarm,
+    );
+    cardboard.position.set(-2.0, 1.64, depth / 2 + 0.48);
+    g.add(cardboard);
+
+    // Rolling hand-truck trolley + leaning aluminum step ladder on right front wall
+    const trolleyBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.68, 0.08, 0.52), d),
+      crateOrangeMat,
+    );
+    trolleyBase.position.set(1.95, 0.54, depth / 2 + 0.68);
+    g.add(trolleyBase);
+    const trolleyHandle = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.62, 0.92, 0.08), d),
+      rackMetalMat,
+    );
+    trolleyHandle.position.set(1.95, 1.0, depth / 2 + 0.45);
+    g.add(trolleyHandle);
+
+    [-0.22, 0.22].forEach((lx) => {
+      const rail = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.06, 1.9, 0.08), d),
+        mats.metalPole,
+      );
+      rail.rotation.x = -0.25;
+      rail.position.set(2.85 + lx, 1.28, depth / 2 + 0.34);
+      g.add(rail);
+    });
+
+    // Interior storage shelving racks, stacked bins & archive boxes
+    [-2.05, 2.05].forEach((sx, sIdx) => {
+      const inRack = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.75, 1.85, 0.62), d),
+        rackMetalMat,
+      );
+      inRack.position.set(sx, 1.35, -1.95);
+      const binA = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.55, 0.38, 0.45), d),
+        sIdx === 0 ? crateBlueMat : crateOrangeMat,
+      );
+      binA.position.set(sx - 0.35, 1.05, -1.55);
+      const binB = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.55, 0.42, 0.45), d),
         mats.woodWarm,
       );
-      slat.position.set(vx, 1.3, depth / 2 + 0.06);
+      binB.position.set(sx + 0.35, 1.65, -1.55);
+      g.add(inRack, binA, binB);
+    });
+  } else if (style === 'home_ec') {
+    const pinkClothMat = new THREE.MeshStandardMaterial({ color: 0xec4899, roughness: 0.6 });
+    const tealClothMat = new THREE.MeshStandardMaterial({ color: 0x14b8a6, roughness: 0.6 });
+    const brassPanMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      roughness: 0.22,
+      metalness: 0.78,
+    });
+    d.materials.push(pinkClothMat, tealClothMat, brassPanMat);
+
+    // Cheerful scalloped front awning over Home Ec craft/culinary porch
+    const ecAwning = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(5.8, 0.14, 1.3), d),
+      pinkClothMat,
+    );
+    ecAwning.position.set(0, 2.72, depth / 2 + 0.58);
+    ecAwning.rotation.x = 0.25;
+    g.add(ecAwning);
+
+    // Culinary demo counter with stove + shiny Thai brass dessert pan & woven baskets
+    const cookCounter = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.35, 0.88, 0.72), d),
+      mats.wallWhite,
+    );
+    cookCounter.position.set(-2.65, 0.84, depth / 2 + 0.66);
+    g.add(cookCounter);
+    const wok = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.3, 0.16, 0.16, 10), d),
+      brassPanMat,
+    );
+    wok.position.set(-2.95, 1.36, depth / 2 + 0.66);
+    g.add(wok);
+    const basket = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.28, 0.22, 0.22, 10), d),
+      mats.woodWarm,
+    );
+    basket.position.set(-2.05, 1.39, depth / 2 + 0.66);
+    g.add(basket);
+
+    // Twin dressmaking mannequins with colorful fabric sashes on right porch
+    [
+      [2.1, pinkClothMat],
+      [2.95, tealClothMat],
+    ].forEach(([mx, clothMat]) => {
+      const stand = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.04, 0.16, 0.75, 8), d),
+        mats.woodDark,
+      );
+      stand.position.set(mx as number, 0.78, depth / 2 + 0.64);
+      g.add(stand);
+
+      const torso = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.68, 10), d),
+        clothMat as THREE.Material,
+      );
+      torso.position.set(mx as number, 1.46, depth / 2 + 0.64);
+      g.add(torso);
+    });
+
+    // Interior Home Economics kitchen island, sewing tables, stove & cookware rack
+    const ecIsland = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(3.2, 0.86, 1.1), d),
+      mats.wallWhite,
+    );
+    ecIsland.position.set(-2.2, 0.86, -1.35);
+    const ecPan = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.28, 0.16, 0.16, 10), d),
+      brassPanMat,
+    );
+    ecPan.position.set(-2.85, 1.38, -1.35);
+    const sewTable = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.8, 0.76, 0.85), d),
+      mats.woodWarm,
+    );
+    sewTable.position.set(2.6, 0.82, -1.4);
+    const sewCloth = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.75, 0.08, 0.62), d),
+      pinkClothMat,
+    );
+    sewCloth.position.set(2.6, 1.24, -1.4);
+    const ecCab = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.9, 1.8, 0.52), d),
+      mats.woodDark,
+    );
+    ecCab.position.set(0, 1.35, -depth / 2 + 0.42);
+    g.add(ecIsland, ecPan, sewTable, sewCloth, ecCab);
+  } else if (style === 'compost') {
+    const soilDarkMat = new THREE.MeshStandardMaterial({ color: 0x3f2e21, roughness: 0.95 });
+    const leafMulchMat = new THREE.MeshStandardMaterial({ color: 0x4d7c0f, roughness: 0.9 });
+    const sackBeigeMat = new THREE.MeshStandardMaterial({ color: 0xe7d8c1, roughness: 0.85 });
+    d.materials.push(soilDarkMat, leafMulchMat, sackBeigeMat);
+
+    // Wooden slat vents on upper front wall + 3-bay compost bins below
+    [-2.4, 2.4].forEach((vx) => {
+      const slat = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.5, 0.82, 0.16), d),
+        mats.woodWarm,
+      );
+      slat.position.set(vx, 1.85, depth / 2 + 0.06);
       g.add(slat);
     });
+
+    // 3-bay open wooden compost bins filled with soil & organic mulch
+    [-2.8, -1.9, -1.0].forEach((bx, bIdx) => {
+      const binFrame = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.84, 0.72, 0.78), d),
+        mats.woodDark,
+      );
+      binFrame.position.set(bx, 0.76, depth / 2 + 0.56);
+      g.add(binFrame);
+
+      const fill = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.72, 0.22, 0.66), d),
+        bIdx === 0 ? leafMulchMat : soilDarkMat,
+      );
+      fill.position.set(bx, 1.06, depth / 2 + 0.56);
+      g.add(fill);
+    });
+
+    // Stacked organic fertilizer sacks + wheelbarrow + green watering can
+    [0, 1].forEach((layer) => {
+      [-0.45, 0.45].forEach((sx) => {
+        const sack = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.68, 0.24, 0.48), d),
+          sackBeigeMat,
+        );
+        sack.position.set(2.05 + sx * 0.62, 0.54 + layer * 0.24, depth / 2 + 0.58);
+        g.add(sack);
+      });
+    });
+
+    const wateringCan = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.16, 0.18, 0.34, 8), d),
+      mats.fenceGreen,
+    );
+    wateringCan.position.set(1.15, 0.57, depth / 2 + 0.78);
+    g.add(wateringCan);
+
+    // Interior organic compost bins, soil mounds & fertilizer bags
+    [-1.8, 0, 1.8].forEach((bx, idx) => {
+      const inBin = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.3, 0.85, 1.25), d),
+        mats.woodDark,
+      );
+      inBin.position.set(bx, 0.85, -1.85);
+      const inMulch = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.12, 0.28, 1.05), d),
+        idx === 1 ? leafMulchMat : soilDarkMat,
+      );
+      inMulch.position.set(bx, 1.22, -1.85);
+      g.add(inBin, inMulch);
+    });
+    const inSack = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.05, 0.42, 0.68), d),
+      sackBeigeMat,
+    );
+    inSack.position.set(-2.35, 0.65, 0.35);
+    g.add(inSack);
   }
 
   if (addPointLight) {
@@ -4960,44 +7802,72 @@ function buildInstancedFoliage(
   const treeCoords: Array<[number, number, number]> = [
     // Front sidewalk & wall (centered cleanly on frontSidewalk Z = 54.4)
     [44, 54.4, 1.1],
+    [38.5, 54.4, 1.05],
     [34, 54.4, 0.95],
     [31.2, 54.4, 1.0],
+    [28.5, 54.4, 1.0],
     [5, 54.4, 1.05],
+    [-2, 54.4, 1.1],
     [-10, 54.4, 1.15],
+    [-17, 54.4, 1.05],
     [-23.5, 54.4, 1.0],
+    [-32, 54.4, 1.1],
     [-40, 54.4, 1.1],
+    [-46, 54.4, 1.05],
 
-    // Right zone around Sala / Infirmary / Canteen
+    // Right zone around Sala / Infirmary / Canteen / East perimeter
     [45, 47, 1.15],
+    [45, 40, 1.05],
     [45, 32, 1.0],
+    [45, 26, 1.05],
     [45, 21, 1.1],
+    [45, 14, 1.05],
     [17, 45, 0.95],
+    [17, 36, 1.0],
     [17, 30, 1.05],
+    [17, 24, 0.95],
     [17, 20, 1.0],
 
-    // Flagpole lawn perimeter
+    // Flagpole & Front Ditch lawn perimeter
+    [4.5, 44, 0.95],
     [2, 37, 0.95],
     [2, 29, 0.9],
+    [4.5, 24, 0.95],
     [2, 20, 1.0],
+    [-22, 49.5, 1.05],
     [-19, 44, 1.1],
+    [-22, 39, 1.0],
     [-19, 34, 1.0],
+    [-22, 27, 1.0],
     [-19, 23, 1.05],
 
-    // Left corner pond & Takraw
+    // Left corner pond, Takraw & Sports Perimeter
     [-25, 47, 1.1],
     [-45, 47, 1.15],
     [-45, 30, 1.0],
+    [-46.5, 21, 1.05],
+    [-46.5, 12, 1.05],
+    [-46.5, 3, 1.1],
+    [-46.5, -13, 1.1],
+    [-46.5, -28, 1.1],
+    [-25, -26, 1.0],
+    [-25, -36, 1.05],
 
-    // Academic courtyard around Building 1 & 2
+    // Academic courtyard around Building 1, Building 2 & Water Pavilion
     [5.2, 12, 0.9],
     [5.2, 2, 0.95],
     [5.2, -6.5, 0.95],
+    [5.2, -14, 0.95],
     [5.2, -22, 0.9],
+    [5.2, -27, 0.95],
+    [-14.5, -16, 0.9],
     [-14.5, -22.5, 0.85],
     [-14.5, -31.5, 0.95],
     [5.2, -32, 1.0],
+    [16, -24, 1.0],
+    [16, -34, 1.05],
 
-    // Right back row
+    // Right back row & Restroom garden
     [45, 10, 1.0],
     [45, -5, 1.1],
     [45, -20, 1.0],
@@ -5005,28 +7875,43 @@ function buildInstancedFoliage(
     [45, -52, 1.05],
     [20, 5, 0.9],
     [20, -10, 0.95],
+    [21, -52, 1.05],
+    [34, -52, 1.0],
 
     // Back & Gym perimeter
     [10, -52, 1.1],
+    [-24, -54, 1.1],
     [-28, -48, 1.15],
     [-44, -42, 1.1],
+    [-44, -53, 1.1],
     [-44, 12, 1.05],
 
     // Outer countryside & surrounding community yards
     [92, 35, 1.3],
     [92, 10, 1.35],
     [92, -25, 1.25],
+    [72, 48, 1.25],
+    [72, -12, 1.2],
+    [-72, 48, 1.2],
+    [-72, -25, 1.25],
     [-92, 36, 1.3],
     [-92, -14, 1.35],
     [-92, -45, 1.2],
+    [68, -68, 1.3],
+    [-68, -68, 1.3],
     [35, -92, 1.3],
     [-25, -92, 1.4],
+    [0, -82, 1.3],
+    [-58, -82, 1.25],
+    [58, -82, 1.25],
 
     // Opposite school & Wat Sambo yard (+Z)
     [-16, 75, 1.1],
     [36, 75, 1.15],
     [-14, 108, 1.15],
     [36, 110, 1.2],
+    [-48, 104, 1.2],
+    [60, 102, 1.2],
   ];
 
   const count = treeCoords.length;
@@ -5212,6 +8097,541 @@ function buildInstancedFoliage(
   flowersMesh.computeBoundingSphere();
 
   scene.add(trunks, crowns1, crowns2, potBodies, potRims, potSoils, flowersMesh);
+
+  // --------------------------------------------------------------------------
+  // LUSH INSTANCED BUSHES & FLOWERING SHRUBS (พุ่มไม้และพุ่มดอกไม้รอบโรงเรียน)
+  // --------------------------------------------------------------------------
+  const bushCoords: Array<[number, number, number]> = [
+    // Inside Front Perimeter Wall (left & right of main gate)
+    [-46, 50.6, 1.1],
+    [-41, 50.6, 1.0],
+    [-36, 50.6, 1.15],
+    [-30, 50.6, 1.05],
+    [-25, 50.6, 1.0],
+    [-19, 50.6, 1.1],
+    [-13, 50.6, 1.0],
+    [-7, 50.6, 1.15],
+    [-1, 50.6, 1.0],
+    [3.8, 50.6, 0.95],
+    [31, 50.6, 1.05],
+    [36.5, 50.6, 1.1],
+    [42, 50.6, 1.05],
+    [46.5, 50.6, 1.15],
+
+    // Around Front Ditch & Main Entrance Sign flanks
+    [-20, 47.4, 0.95],
+    [-14, 47.4, 1.0],
+    [-8, 47.4, 0.9],
+    [-2, 47.4, 1.0],
+    [3.8, 47.4, 0.95],
+    [15.4, 48.8, 1.0],
+    [16.2, 44.5, 0.95],
+
+    // Flanking Main Internal Avenue (X = +6.5 & +13.5)
+    [6.1, 46, 0.9],
+    [6.1, 39.5, 0.95],
+    [6.1, 31.5, 0.9],
+    [6.1, 22, 0.95],
+    [13.9, 46, 0.9],
+    [13.9, 34, 0.95],
+    [13.9, 25, 0.9],
+    [13.9, 9.5, 0.95],
+    [13.9, 1.5, 0.9],
+    [13.9, -7.5, 0.95],
+    [13.9, -18, 0.9],
+    [13.9, -29, 0.95],
+    [13.9, -37, 0.9],
+
+    // Around Top-Left Corner Pond & Hexagonal Pavilion
+    [-26.5, 42.5, 1.05],
+    [-28, 38.5, 0.95],
+    [-42.5, 42.5, 1.05],
+    [-42, 38, 0.95],
+    [-35, 36.8, 0.9],
+    [-24.2, 27.5, 0.95],
+    [-24.2, 21.5, 0.95],
+    [-36.5, 22.5, 1.0],
+    [-42.5, 22.5, 1.05],
+
+    // Around Sala Udom, Infirmary & Canteen borders
+    [18.2, 42.8, 1.0],
+    [32.2, 42.8, 1.0],
+    [32.2, 36.5, 0.95],
+    [25, 32.8, 0.9],
+    [39.5, 31.5, 0.95],
+    [22.5, 26.8, 0.9],
+    [40.5, 26.8, 0.95],
+    [21.8, 19.2, 0.95],
+    [42.2, 19.2, 1.0],
+
+    // Around Building 1 & Building 2 Courtyard Gardens
+    [-12.5, 11.4, 0.95],
+    [-6.5, 11.4, 0.9],
+    [4.4, 9.2, 0.95],
+    [-14.8, 3.2, 0.95],
+    [-14.8, -4.5, 0.95],
+    [4.4, -4.5, 0.9],
+    [-14.2, -12.5, 0.9],
+    [5.8, -11.5, 0.9],
+    [-14.2, -26.5, 1.0],
+    [-11.5, -31.8, 0.95],
+    [-5.5, -31.8, 0.95],
+    [-1.2, -26.5, 1.0],
+    [4.6, -21, 0.95],
+
+    // Around Gym & Football Field Sidelines
+    [-21.5, 11.4, 0.95],
+    [-21.5, 4.8, 0.95],
+    [-21.5, -2.5, 1.0],
+    [-35.2, 10.5, 1.0],
+    [-35.2, -4.5, 1.0],
+    [-47.2, 5.5, 1.05],
+    [-47.2, -8, 1.05],
+    [-47.2, -22, 1.05],
+    [-47.2, -35, 1.05],
+    [-31.5, -26, 0.95],
+
+    // Back Buildings, Restrooms & Right Wall Hedges
+    [47.2, 42, 1.05],
+    [47.2, 34, 1.05],
+    [47.2, 23, 1.05],
+    [47.2, 4, 1.05],
+    [47.2, -12, 1.05],
+    [47.2, -26, 1.05],
+    [47.2, -40, 1.05],
+    [47.2, -52, 1.05],
+    [35, -55.8, 1.0],
+    [22, -55.8, 1.0],
+    [10, -55.8, 1.0],
+    [-1, -55.8, 1.05],
+    [-15, -55.8, 1.05],
+    [-28, -55.8, 1.0],
+    [-40, -55.8, 1.05],
+    [24.5, -35, 0.95],
+    [24.5, -46.5, 0.95],
+    [21.5, -18, 0.95],
+    [21.5, -27, 0.95],
+  ];
+
+  const bushCount = bushCoords.length;
+  const bushMainGeo = trackGeo(new THREE.IcosahedronGeometry(0.68, 2), d);
+  bushMainGeo.translate(0, 0.48, 0);
+  const bushSideGeo = trackGeo(new THREE.IcosahedronGeometry(0.48, 2), d);
+  bushSideGeo.translate(0.45, 0.36, 0.18);
+  const bushLeftGeo = trackGeo(new THREE.IcosahedronGeometry(0.46, 2), d);
+  bushLeftGeo.translate(-0.42, 0.35, -0.16);
+  const bushFlowerGeo = trackGeo(new THREE.IcosahedronGeometry(0.14, 1), d);
+
+  const bushMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.85,
+    metalness: 0.0,
+  });
+  const bushFlrMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.55,
+    metalness: 0.0,
+  });
+  d.materials.push(bushMat, bushFlrMat);
+
+  const bushMain = new THREE.InstancedMesh(bushMainGeo, bushMat, bushCount);
+  const bushSideR = new THREE.InstancedMesh(bushSideGeo, bushMat, bushCount);
+  const bushSideL = new THREE.InstancedMesh(bushLeftGeo, bushMat, bushCount);
+  const bushFlrMesh = new THREE.InstancedMesh(bushFlowerGeo, bushFlrMat, bushCount * 3);
+
+  bushMain.castShadow = true;
+  bushMain.receiveShadow = true;
+  bushSideR.castShadow = true;
+  bushSideR.receiveShadow = true;
+  bushSideL.castShadow = true;
+
+  const bushGreens = [0x15803d, 0x16a34a, 0x22c55e, 0x4d7c0f];
+  const shrubFlowerColors = [0xf43f5e, 0xfacc15, 0xfb923c, 0xf472b6, 0xffffff];
+  const flrOffsets: Array<[number, number, number]> = [
+    [0.24, 0.92, 0.2],
+    [-0.3, 0.72, 0.28],
+    [0.42, 0.64, -0.18],
+  ];
+
+  bushCoords.forEach(([bx, bz, bs], idx) => {
+    dummy.position.set(bx, 0, bz);
+    dummy.rotation.set(0, (idx * 1.15) % (Math.PI * 2), 0);
+    dummy.scale.set(bs, bs * (0.85 + (idx % 3) * 0.1), bs);
+    dummy.updateMatrix();
+
+    bushMain.setMatrixAt(idx, dummy.matrix);
+    bushSideR.setMatrixAt(idx, dummy.matrix);
+    bushSideL.setMatrixAt(idx, dummy.matrix);
+
+    cColor.setHex(bushGreens[idx % bushGreens.length]);
+    bushMain.setColorAt(idx, cColor);
+    cColor.offsetHSL(0.015, 0.02, 0.04);
+    bushSideR.setColorAt(idx, cColor);
+    cColor.offsetHSL(-0.01, 0.0, -0.04);
+    bushSideL.setColorAt(idx, cColor);
+
+    const petalHex = shrubFlowerColors[idx % shrubFlowerColors.length];
+    flrOffsets.forEach(([fx, fy, fz], fIdx) => {
+      flowerLocal.position.set(fx, fy, fz);
+      flowerLocal.rotation.set(fIdx, fIdx * 0.8, 0);
+      flowerLocal.scale.setScalar(0.95);
+      flowerLocal.updateMatrix();
+      finalFlowerMat.multiplyMatrices(dummy.matrix, flowerLocal.matrix);
+      bushFlrMesh.setMatrixAt(idx * 3 + fIdx, finalFlowerMat);
+      cColor.setHex(petalHex);
+      bushFlrMesh.setColorAt(idx * 3 + fIdx, cColor);
+    });
+  });
+
+  [bushMain, bushSideR, bushSideL, bushFlrMesh].forEach((m) => {
+    m.instanceMatrix.needsUpdate = true;
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+    m.computeBoundingSphere();
+  });
+
+  scene.add(bushMain, bushSideR, bushSideL, bushFlrMesh);
+}
+
+function buildCampusSeatingAreas(
+  scene: THREE.Scene,
+  mats: CampusMaterials,
+  d: NightLightRefs['disposables'],
+) {
+  const seatingGroup = new THREE.Group();
+
+  const ironMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.42,
+    metalness: 0.72,
+  });
+  const marbleTopMat = new THREE.MeshStandardMaterial({
+    color: 0xf1f5f9,
+    roughness: 0.22,
+    metalness: 0.08,
+  });
+  const marblePedestalMat = new THREE.MeshStandardMaterial({
+    color: 0xcbd5e1,
+    roughness: 0.35,
+    metalness: 0.05,
+  });
+  d.materials.push(ironMat, marbleTopMat, marblePedestalMat);
+
+  // Helper A: Wooden Slatted Park Bench with Cast-Iron Armrests (5-part composite)
+  const makeParkBench = () => {
+    const b = new THREE.Group();
+    [-0.74, 0.74].forEach((lx) => {
+      const frame = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.08, 0.56, 0.56), d),
+        ironMat,
+      );
+      frame.position.set(lx, 0.28, 0);
+      const backPost = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.07, 0.52, 0.07), d),
+        ironMat,
+      );
+      backPost.rotation.x = -0.15;
+      backPost.position.set(lx, 0.74, -0.24);
+      const armrest = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.08, 0.06, 0.48), d),
+        ironMat,
+      );
+      armrest.position.set(lx, 0.58, 0.02);
+      b.add(frame, backPost, armrest);
+    });
+
+    [-0.14, 0.02, 0.18].forEach((sz) => {
+      const seatSlat = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.66, 0.06, 0.12), d),
+        mats.woodWarm,
+      );
+      seatSlat.position.set(0, 0.44, sz);
+      b.add(seatSlat);
+    });
+
+    [0.68, 0.86].forEach((by, i) => {
+      const backSlat = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.66, 0.12, 0.06), d),
+        mats.woodWarm,
+      );
+      backSlat.rotation.x = -0.15;
+      backSlat.position.set(0, by, -0.21 - i * 0.03);
+      b.add(backSlat);
+    });
+    return b;
+  };
+
+  // Helper B: Thai Polished Marble Garden Table & 4 Curved Stools (ชุดโต๊ะหินอ่อนนั่งเล่น)
+  const makeMarbleSet = () => {
+    const m = new THREE.Group();
+    const ped = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.24, 0.34, 0.68, 12), d),
+      marblePedestalMat,
+    );
+    ped.position.y = 0.34;
+    const top = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.76, 0.76, 0.09, 20), d),
+      marbleTopMat,
+    );
+    top.position.y = 0.72;
+    m.add(ped, top);
+
+    [0, Math.PI / 2, Math.PI, (Math.PI * 3) / 2].forEach((ang) => {
+      const dist = 1.05;
+      const sx = Math.cos(ang) * dist;
+      const sz = Math.sin(ang) * dist;
+      const stoolLeg = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.14, 0.18, 0.38, 10), d),
+        marblePedestalMat,
+      );
+      stoolLeg.position.set(sx, 0.19, sz);
+      const stoolTop = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.24, 0.24, 0.07, 14), d),
+        marbleTopMat,
+      );
+      stoolTop.position.set(sx, 0.41, sz);
+      m.add(stoolLeg, stoolTop);
+    });
+    return m;
+  };
+
+  // Helper C: Shaded Garden Umbrella Patio Table & 4 Chairs (ชุดโต๊ะสนามพร้อมร่มกันแดด)
+  const umbrellaGreenMat = new THREE.MeshStandardMaterial({
+    color: 0x166534,
+    roughness: 0.85,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const umbrellaCreamMat = new THREE.MeshStandardMaterial({
+    color: 0xfef9c3,
+    roughness: 0.88,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const planterSoilMat = new THREE.MeshStandardMaterial({
+    color: 0x5c3d28,
+    roughness: 0.96,
+  });
+  const bushGreenMat = new THREE.MeshStandardMaterial({
+    color: 0x2f8540,
+    roughness: 0.88,
+  });
+  const flowerYellowMat = new THREE.MeshStandardMaterial({
+    color: 0xfacc15,
+    roughness: 0.65,
+  });
+  d.materials.push(
+    umbrellaGreenMat,
+    umbrellaCreamMat,
+    planterSoilMat,
+    bushGreenMat,
+    flowerYellowMat,
+  );
+
+  const makeUmbrellaSet = (greenCanopy: boolean) => {
+    const u = new THREE.Group();
+    const pole = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.055, 0.075, 2.75, 10), d),
+      ironMat,
+    );
+    pole.position.y = 1.38;
+    const basePlate = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.45, 0.5, 0.1, 14), d),
+      marblePedestalMat,
+    );
+    basePlate.position.y = 0.05;
+    const tableTop = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.84, 0.84, 0.08, 22), d),
+      mats.woodWarm,
+    );
+    tableTop.position.y = 0.78;
+    const canopy = new THREE.Mesh(
+      trackGeo(new THREE.ConeGeometry(1.88, 0.58, 12, 1, false), d),
+      greenCanopy ? umbrellaGreenMat : umbrellaCreamMat,
+    );
+    canopy.position.y = 2.66;
+    const finial = new THREE.Mesh(
+      trackGeo(new THREE.SphereGeometry(0.09, 10, 8), d),
+      mats.goldAccent,
+    );
+    finial.position.y = 2.98;
+    u.add(pole, basePlate, tableTop, canopy, finial);
+
+    [0, Math.PI / 2, Math.PI, (Math.PI * 3) / 2].forEach((ang) => {
+      const ch = new THREE.Group();
+      ch.position.set(Math.cos(ang) * 1.12, 0, Math.sin(ang) * 1.12);
+      ch.rotation.y = -ang - Math.PI / 2;
+      const seat = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.46, 0.06, 0.44), d),
+        mats.woodWarm,
+      );
+      seat.position.y = 0.45;
+      const back = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.46, 0.42, 0.05), d),
+        mats.woodWarm,
+      );
+      back.position.set(0, 0.68, -0.2);
+      [
+        [-0.19, -0.17],
+        [0.19, -0.17],
+        [-0.19, 0.17],
+        [0.19, 0.17],
+      ].forEach(([lx, lz]) => {
+        const leg = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.045, 0.44, 0.045), d),
+          ironMat,
+        );
+        leg.position.set(lx, 0.22, lz);
+        ch.add(leg);
+      });
+      ch.add(seat, back);
+      u.add(ch);
+    });
+    return u;
+  };
+
+  // Helper D: Square Flowering Planter Box with Wrap-Around Wooden Bench Seat
+  const makePlanterBench = () => {
+    const p = new THREE.Group();
+    const box = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.1, 0.52, 2.1), d),
+      mats.stoneRim,
+    );
+    box.position.y = 0.26;
+    const soil = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.88, 0.08, 1.88), d),
+      planterSoilMat,
+    );
+    soil.position.y = 0.52;
+    p.add(box, soil);
+
+    // Wrap-around wooden seating planks on all 4 sides
+    [
+      [0, 0.46, 1.26, 2.52, 0.36],
+      [0, 0.46, -1.26, 2.52, 0.36],
+      [1.26, 0.46, 0, 0.36, 2.2],
+      [-1.26, 0.46, 0, 0.36, 2.2],
+    ].forEach(([px, py, pz, sx, sz]) => {
+      const seat = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(sx, 0.08, sz), d),
+        mats.woodWarm,
+      );
+      seat.position.set(px, py, pz);
+      p.add(seat);
+    });
+
+    // Shrubs + yellow school blossoms inside planter
+    [
+      [-0.45, 0.82, -0.4, 0.46],
+      [0.45, 0.78, -0.35, 0.42],
+      [0.05, 0.96, 0.1, 0.56],
+      [-0.38, 0.76, 0.48, 0.38],
+      [0.48, 0.8, 0.44, 0.4],
+    ].forEach(([sx, sy, sz, sr]) => {
+      const shrub = new THREE.Mesh(
+        trackGeo(new THREE.DodecahedronGeometry(sr, 1), d),
+        bushGreenMat,
+      );
+      shrub.position.set(sx, sy, sz);
+      p.add(shrub);
+      const bloom = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(0.09, 8, 6), d),
+        flowerYellowMat,
+      );
+      bloom.position.set(sx + sr * 0.32, sy + sr * 0.55, sz + 0.12);
+      p.add(bloom);
+    });
+    return p;
+  };
+
+  const benchSpots: Array<[number, number, number]> = [
+    // Flanking Main Avenue & Flagpole Lawn (kept well outside assembly grid)
+    [4.6, 33, -Math.PI / 2],
+    [4.6, 26, -Math.PI / 2],
+    [4.6, 39.5, -Math.PI / 2],
+    [-19.5, 38, Math.PI / 2],
+    [-19.5, 29, Math.PI / 2],
+    [-19.5, 43.5, Math.PI / 2],
+    // Around Top-Left Corner Pond & Hexagonal Pavilion
+    [-29.5, 35.5, Math.PI],
+    [-40.5, 35.5, Math.PI],
+    [-23.5, 24, -Math.PI / 2],
+    // Gym & Football Sidelines + West Scenic Edge
+    [-21.4, 8.5, Math.PI / 2],
+    [-31.8, -5, Math.PI / 2],
+    [-31.8, -20, Math.PI / 2],
+    [-45.0, 14, Math.PI / 2],
+    [-45.0, 22, Math.PI / 2],
+    [-45.0, 29, Math.PI / 2],
+    // Academic Courtyard, Water Pavilion & Back Scenic Lawn
+    [4.6, 0.5, -Math.PI / 2],
+    [4.6, -24, -Math.PI / 2],
+    [-14.5, -27.5, Math.PI / 2],
+    [-4.5, -33.5, Math.PI],
+    [15.8, -8.5, Math.PI / 2],
+    [15.8, -19.5, Math.PI / 2],
+    // Infirmary / Canteen / Right Garden Walk
+    [16.2, 32, Math.PI / 2],
+    [42.2, 28, -Math.PI / 2],
+    [42.2, 36, -Math.PI / 2],
+    [27.5, -24, Math.PI / 2],
+  ];
+
+  benchSpots.forEach(([bx, bz, rotY]) => {
+    const bench = makeParkBench();
+    bench.position.set(bx, 0.05, bz);
+    bench.rotation.y = rotY;
+    seatingGroup.add(bench);
+  });
+
+  const marbleSetSpots: Array<[number, number]> = [
+    [17.5, 41.5], // Shade corner near Sala Udom
+    [-15.5, 46.2], // Front ditch shade nook
+    [20.2, 21.5], // Canteen outdoor shade lawn
+    [-2.0, -26.0], // Garden beside Water Pavilion pond
+    [-14.5, -19.5], // Behind Building 2 shade corner
+    [-31.5, 21.5], // Takraw & Hexagonal Pavilion seating
+    [38.5, 42.5], // Open lawn behind Sala Udom
+    [16.8, 46.0], // Front right entrance shade nook
+    [-39.0, 44.0], // West front lawn overlooking campus
+    [22.5, -32.5], // Back east lawn near nursery & hills
+  ];
+
+  marbleSetSpots.forEach(([mx, mz]) => {
+    const mSet = makeMarbleSet();
+    mSet.position.set(mx, 0.05, mz);
+    seatingGroup.add(mSet);
+  });
+
+  const umbrellaSpots: Array<[number, number, boolean]> = [
+    [21.5, 31.5, true], // Open lawn between Canteen & Sala Udom
+    [27.5, 31.5, false],
+    [38.5, 30.0, true], // East garden lawn next to Canteen
+    [23.5, -10.0, false], // Open courtyard east of Building 2
+    [23.5, -16.5, true],
+    [-39.5, 28.5, true], // West scenic picnic lawn
+    [30.5, -31.5, false], // Beside Nursery greenhouse
+  ];
+
+  umbrellaSpots.forEach(([ux, uz, green]) => {
+    const uSet = makeUmbrellaSet(green);
+    uSet.position.set(ux, 0.05, uz);
+    seatingGroup.add(uSet);
+  });
+
+  const planterBenchSpots: Array<[number, number]> = [
+    [24.5, 35.2], // Focal center seat between Canteen & Sala Udom
+    [19.5, -13.2], // East academic courtyard centerpiece
+    [-19.5, -33.2], // Northwest garden overlook
+  ];
+
+  planterBenchSpots.forEach(([px, pz]) => {
+    const pb = makePlanterBench();
+    pb.position.set(px, 0.05, pz);
+    seatingGroup.add(pb);
+  });
+
+  enableShadows(seatingGroup, true, true);
+  scene.add(seatingGroup);
 }
 
 function buildStreetlights(
@@ -5288,35 +8708,49 @@ function buildLowPolyClouds(
 ): THREE.Group {
   const cloudsGroup = new THREE.Group();
   const cloudMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.9,
+    color: 0xfefefe,
+    roughness: 0.96,
     metalness: 0.0,
-    flatShading: true,
+    flatShading: false,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.56,
+    depthWrite: false,
   });
   d.materials.push(cloudMat);
 
   const cloudSpots: Array<[number, number, number, number]> = [
-    [-65, 42, -55, 1.3],
-    [45, 46, -68, 1.5],
-    [-20, 44, -85, 1.1],
-    [72, 40, 18, 1.2],
-    [-80, 45, 25, 1.4],
+    [-75, 58, -68, 1.45],
+    [52, 62, -78, 1.65],
+    [-22, 66, -96, 1.25],
+    [82, 56, 20, 1.35],
+    [-92, 60, 28, 1.5],
+    [10, 64, 72, 1.2],
   ];
 
   cloudSpots.forEach(([cx, cy, cz, scale]) => {
     const cg = new THREE.Group();
     cg.position.set(cx, cy, cz);
-    cg.scale.setScalar(scale);
+    cg.scale.set(scale * 1.45, scale * 0.58, scale * 1.1);
 
-    const p1 = new THREE.Mesh(trackGeo(new THREE.IcosahedronGeometry(3.2, 1), d), cloudMat);
-    const p2 = new THREE.Mesh(trackGeo(new THREE.IcosahedronGeometry(2.4, 1), d), cloudMat);
-    p2.position.set(-2.6, -0.4, 0.3);
-    const p3 = new THREE.Mesh(trackGeo(new THREE.IcosahedronGeometry(2.5, 1), d), cloudMat);
-    p3.position.set(2.5, -0.3, -0.2);
-
-    cg.add(p1, p2, p3);
+    const puffs: Array<[number, number, number, number]> = [
+      [0, 0.35, 0, 3.3],
+      [-2.9, -0.2, 0.4, 2.45],
+      [2.85, -0.15, -0.3, 2.6],
+      [-1.4, 0.5, -1.1, 2.15],
+      [1.35, 0.45, 1.1, 2.05],
+      [4.5, -0.45, 0.25, 1.7],
+      [-4.6, -0.5, -0.2, 1.65],
+    ];
+    for (const [px, py, pz, r] of puffs) {
+      const m = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(r, 18, 14), d),
+        cloudMat,
+      );
+      m.position.set(px, py, pz);
+      m.castShadow = false;
+      m.receiveShadow = false;
+      cg.add(m);
+    }
     cloudsGroup.add(cg);
   });
 
@@ -5485,6 +8919,91 @@ function buildCampusWalkers(
   enableShadows(walkersGroup, true, false);
   scene.add(walkersGroup);
   return { walkersGroup, walkers };
+}
+
+function createGuideStudent(
+  scene: THREE.Scene,
+  mats: CampusMaterials,
+  d: NightLightRefs['disposables'],
+): GuideStudentRig {
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.75 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x1e1b18, roughness: 0.86 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.8 });
+  const shortsMat = new THREE.MeshStandardMaterial({ color: 0x1e3a8a, roughness: 0.78 });
+  const backpackMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.72 });
+  const sashMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45 });
+  d.materials.push(skinMat, hairMat, shoeMat, shortsMat, backpackMat, sashMat);
+
+  const g = new THREE.Group();
+  g.visible = false;
+
+  const legGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.5, 0.14), d);
+  const shoeGeo = trackGeo(new THREE.BoxGeometry(0.13, 0.08, 0.2), d);
+  const armGeo = trackGeo(new THREE.BoxGeometry(0.1, 0.4, 0.1), d);
+  const torsoGeo = trackGeo(new THREE.BoxGeometry(0.35, 0.46, 0.22), d);
+  const headGeo = trackGeo(new THREE.SphereGeometry(0.16, 12, 10), d);
+  const hairGeo = trackGeo(
+    new THREE.SphereGeometry(0.166, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
+    d,
+  );
+
+  const leftLeg = new THREE.Group();
+  leftLeg.position.set(-0.09, 0.58, 0);
+  const lLeg = new THREE.Mesh(legGeo, shortsMat);
+  lLeg.position.y = -0.25;
+  const lShoe = new THREE.Mesh(shoeGeo, shoeMat);
+  lShoe.position.set(0, -0.51, 0.03);
+  leftLeg.add(lLeg, lShoe);
+
+  const rightLeg = new THREE.Group();
+  rightLeg.position.set(0.09, 0.58, 0);
+  const rLeg = new THREE.Mesh(legGeo, shortsMat);
+  rLeg.position.y = -0.25;
+  const rShoe = new THREE.Mesh(shoeGeo, shoeMat);
+  rShoe.position.set(0, -0.51, 0.03);
+  rightLeg.add(rLeg, rShoe);
+
+  const torso = new THREE.Mesh(torsoGeo, mats.wallWhite);
+  torso.position.y = 0.82;
+
+  // Student guide sash (green-white school ambassador)
+  const sash = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.07, 0.48, 0.24), d),
+    sashMat,
+  );
+  sash.position.set(0.02, 0.82, 0);
+  sash.rotation.z = -0.45;
+
+  const head = new THREE.Mesh(headGeo, skinMat);
+  head.position.y = 1.24;
+
+  const hair = new THREE.Mesh(hairGeo, hairMat);
+  hair.position.set(0, 1.26, -0.01);
+  hair.rotation.x = -0.15;
+
+  const leftArm = new THREE.Group();
+  leftArm.position.set(-0.23, 1.02, 0);
+  const lArm = new THREE.Mesh(armGeo, mats.wallWhite);
+  lArm.position.y = -0.18;
+  leftArm.add(lArm);
+
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.23, 1.02, 0);
+  const rArm = new THREE.Mesh(armGeo, mats.wallWhite);
+  rArm.position.y = -0.18;
+  rightArm.add(rArm);
+
+  const backpack = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.26, 0.34, 0.14), d),
+    backpackMat,
+  );
+  backpack.position.set(0, 0.84, -0.16);
+
+  g.add(leftLeg, rightLeg, torso, sash, head, hair, leftArm, rightArm, backpack);
+  enableShadows(g, true, false);
+  scene.add(g);
+
+  return { group: g, leftLeg, rightLeg, leftArm, rightArm };
 }
 
 function buildYumStallsAndVendors(
@@ -5930,6 +9449,9 @@ function buildSplitRestrooms(
   mats: CampusMaterials,
   nightRefs: NightLightRefs,
   d: NightLightRefs['disposables'],
+  clickables: THREE.Object3D[],
+  doorAnimators: Record<string, DoorAnimator>,
+  pendingEntries: PendingRoomEntry[],
 ): THREE.Group {
   const restroomGroup = new THREE.Group();
 
@@ -6041,6 +9563,105 @@ function buildSplitRestrooms(
   spineWalkway.position.set(29.5, 0.05, -39.2);
   restroomGroup.add(spineWalkway);
 
+  const clearGlassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe0f2fe,
+    roughness: 0.08,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
+  });
+  const tileFloorMat = new THREE.MeshStandardMaterial({
+    color: 0xf1f5f9,
+    roughness: 0.42,
+    metalness: 0.04,
+  });
+  const porcelainMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.18,
+    metalness: 0.06,
+  });
+  const toiletWaterMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    roughness: 0.1,
+    transparent: true,
+    opacity: 0.82,
+  });
+  const femaleBucketMat = new THREE.MeshStandardMaterial({ color: 0xf43f5e, roughness: 0.42 });
+  const maleBucketMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.42 });
+  const dipperYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.45 });
+  const stallDividerMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
+  d.materials.push(
+    clearGlassMat,
+    tileFloorMat,
+    porcelainMat,
+    toiletWaterMat,
+    femaleBucketMat,
+    maleBucketMat,
+    dipperYellowMat,
+    stallDividerMat,
+  );
+
+  // Helper: 5-part Porcelain Toilet + Water Bucket & Dipper inside cubicle
+  const buildToiletAndBucket = (bucketMat: THREE.Material) => {
+    const unit = new THREE.Group();
+
+    // Porcelain pedestal + curved bowl + rim + rear cistern tank + chrome flush lever
+    const baseFoot = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.16, 0.2, 0.22, 12), d),
+      porcelainMat,
+    );
+    baseFoot.position.set(0, 0.11, 0.04);
+    const bowl = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.24, 0.17, 0.22, 14), d),
+      porcelainMat,
+    );
+    bowl.position.set(0, 0.3, 0.08);
+    const seatRim = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(0.19, 0.045, 8, 16), d),
+      porcelainMat,
+    );
+    seatRim.rotation.x = Math.PI / 2;
+    seatRim.position.set(0, 0.42, 0.08);
+    const tank = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.42, 0.44, 0.2), d),
+      porcelainMat,
+    );
+    tank.position.set(0, 0.58, -0.2);
+    const flushLever = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.03, 0.04), d),
+      mats.metalPole,
+    );
+    flushLever.position.set(0.17, 0.72, -0.09);
+    unit.add(baseFoot, bowl, seatRim, tank, flushLever);
+
+    // Water Bucket (ถังน้ำ) + water surface + floating dipper bowl (ขันตักน้ำ)
+    const bucket = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.2, 0.15, 0.36, 14), d),
+      bucketMat,
+    );
+    bucket.position.set(0.42, 0.18, 0.04);
+    const bucketRim = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(0.2, 0.02, 6, 14), d),
+      porcelainMat,
+    );
+    bucketRim.rotation.x = Math.PI / 2;
+    bucketRim.position.set(0.42, 0.36, 0.04);
+    const bucketWater = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.18, 0.18, 0.03, 12), d),
+      toiletWaterMat,
+    );
+    bucketWater.position.set(0.42, 0.31, 0.04);
+    const dipper = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.09, 0.06, 0.08, 10), d),
+      dipperYellowMat,
+    );
+    dipper.position.set(0.41, 0.36, 0.05);
+    unit.add(bucket, bucketRim, bucketWater, dipper);
+
+    return unit;
+  };
+
   const buildUnit = (opts: {
     z: number;
     isFemale: boolean;
@@ -6054,13 +9675,14 @@ function buildSplitRestrooms(
     const width = 8.4;
     const depth = 5.8;
     const height = 3.1;
+    const wallT = 0.16;
 
     const g = new THREE.Group();
     g.position.set(36, 0, z);
     // Rotate so local +Z front faces West (-X) toward the campus road and camera
     g.rotation.y = -Math.PI / 2;
 
-    // Building plinth & body
+    // Building plinth & tiled interior floor
     const plinth = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(width + 0.7, 0.38, depth + 0.7), d),
       mats.concreteBase,
@@ -6068,60 +9690,284 @@ function buildSplitRestrooms(
     plinth.position.y = 0.19;
     g.add(plinth);
 
-    const body = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(width, height, depth), d),
+    const tileFloor = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width - 0.3, 0.04, depth - 0.3), d),
+      tileFloorMat,
+    );
+    tileFloor.position.y = 0.4;
+    g.add(tileFloor);
+
+    // Hollow Perimeter Walls (Back solid wall + Lower/Upper Side & Front Spandrels + Wide Clear Glass Windows)
+    const backWall = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width, height, wallT), d),
       wallMat,
     );
-    body.position.y = 0.38 + height / 2;
-    g.add(body);
+    backWall.position.set(0, 0.38 + height / 2, -depth / 2 + wallT / 2);
+    g.add(backWall);
 
-    const baseboard = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(width + 0.12, 0.32, depth + 0.12), d),
-      trimMat,
-    );
-    baseboard.position.y = 0.54;
-    g.add(baseboard);
+    // Side walls with wide lower-sill panoramic viewing glass so stalls are clearly visible
+    [-width / 2 + wallT / 2, width / 2 - wallT / 2].forEach((sx) => {
+      const lowWall = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(wallT, 0.75, depth), d),
+        wallMat,
+      );
+      lowWall.position.set(sx, 0.38 + 0.375, 0);
+      const topWall = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(wallT, 0.55, depth), d),
+        wallMat,
+      );
+      topWall.position.set(sx, 0.38 + height - 0.275, 0);
+      const sideGlass = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.06, 1.8, depth - 0.8), d),
+        clearGlassMat,
+      );
+      sideGlass.position.set(sx, 0.38 + 1.65, 0);
+      g.add(lowWall, topWall, sideGlass);
 
-    // Front entrance door (right-center at x = +1.35 so left side houses mirror/vanity on Women's)
+      [-depth / 2 + 0.25, depth / 2 - 0.25].forEach((cz) => {
+        const cornerPost = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(wallT + 0.04, height, 0.45), d),
+          wallMat,
+        );
+        cornerPost.position.set(sx, 0.38 + height / 2, cz);
+        g.add(cornerPost);
+      });
+    });
+
+    // Front wall with open doorway + wide panoramic clear viewing windows
     const doorX = isFemale ? 1.45 : 0;
-    const doorFrame = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.65, 2.32, 0.14), d),
-      mats.wallWhite,
-    );
-    doorFrame.position.set(doorX, 1.54, depth / 2 + 0.03);
-    g.add(doorFrame);
+    const frontZ = depth / 2 - wallT / 2;
 
-    const doorPanel = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.38, 2.15, 0.16), d),
-      trimMat,
+    const frontLowLeft = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width / 2 + doorX - 0.85, 0.72, wallT), d),
+      wallMat,
     );
-    doorPanel.position.set(doorX, 1.5, depth / 2 + 0.05);
-    g.add(doorPanel);
-
-    const doorHandle = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.08, 0.28, 0.08), d),
-      mats.metalPole,
+    frontLowLeft.position.set((-width / 2 + (doorX - 0.85)) / 2, 0.38 + 0.36, frontZ);
+    const frontLowRight = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width / 2 - doorX - 0.85, 0.72, wallT), d),
+      wallMat,
     );
-    doorHandle.position.set(doorX + 0.45, 1.42, depth / 2 + 0.14);
-    g.add(doorHandle);
+    frontLowRight.position.set((width / 2 + (doorX + 0.85)) / 2, 0.38 + 0.36, frontZ);
+    const frontTopHeader = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width, 0.56, wallT), d),
+      wallMat,
+    );
+    frontTopHeader.position.set(0, 0.38 + height - 0.28, frontZ);
+    g.add(frontLowLeft, frontLowRight, frontTopHeader);
 
-    // Ventilation louver windows
-    const winPositions = isFemale ? [3.2, -3.35] : [-2.75, 2.75];
+    // Wide front clear viewing windows flanking doorway
+    const winPositions = isFemale ? [3.15, -3.25] : [-2.65, 2.65];
     winPositions.forEach((wx) => {
       const wf = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(1.35, 0.88, 0.12), d),
+        trackGeo(new THREE.BoxGeometry(1.9, 1.82, 0.08), d),
         mats.wallWhite,
       );
-      wf.position.set(wx, 2.38, depth / 2 + 0.02);
+      wf.position.set(wx, 0.38 + 1.62, frontZ + 0.02);
       g.add(wf);
 
       const wg = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(1.15, 0.7, 0.14), d),
-        mats.windowMat,
+        trackGeo(new THREE.BoxGeometry(1.72, 1.64, 0.04), d),
+        clearGlassMat,
       );
-      wg.position.set(wx, 2.38, depth / 2 + 0.04);
+      wg.position.set(wx, 0.38 + 1.62, frontZ + 0.04);
       g.add(wg);
     });
+
+    // Split baseboard around front doorway so entrance threshold stays flush
+    const backBase = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(width + 0.12, 0.32, 0.24), d),
+      trimMat,
+    );
+    backBase.position.set(0, 0.54, -depth / 2);
+    g.add(backBase);
+    [-width / 2, width / 2].forEach((sx) => {
+      const sideBase = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.24, 0.32, depth + 0.12), d),
+        trimMat,
+      );
+      sideBase.position.set(sx, 0.54, 0);
+      g.add(sideBase);
+    });
+    const baseLW = Math.max(0.2, width / 2 + doorX - 0.82);
+    const baseRW = Math.max(0.2, width / 2 - doorX - 0.82);
+    const fBaseL = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(baseLW, 0.32, 0.24), d),
+      trimMat,
+    );
+    fBaseL.position.set(-width / 2 + baseLW / 2, 0.54, depth / 2);
+    const fBaseR = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(baseRW, 0.32, 0.24), d),
+      trimMat,
+    );
+    fBaseR.position.set(width / 2 - baseRW / 2, 0.54, depth / 2);
+    g.add(fBaseL, fBaseR);
+
+    // 3-piece hollow door frame + hinged outward-swinging entrance door
+    const jambL = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.14, 2.32, 0.22), d),
+      mats.wallWhite,
+    );
+    jambL.position.set(doorX - 0.76, 1.54, depth / 2 + 0.02);
+    const jambR = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.14, 2.32, 0.22), d),
+      mats.wallWhite,
+    );
+    jambR.position.set(doorX + 0.76, 1.54, depth / 2 + 0.02);
+    const lintel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.66, 0.14, 0.22), d),
+      mats.wallWhite,
+    );
+    lintel.position.set(doorX, 2.63, depth / 2 + 0.02);
+    g.add(jambL, jambR, lintel);
+
+    const doorPivot = new THREE.Group();
+    doorPivot.position.set(doorX - 0.66, 1.48, depth / 2 + 0.07);
+    const doorPanel = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.32, 2.12, 0.08), d),
+      trimMat,
+    );
+    doorPanel.position.set(0.66, 0, 0);
+    const doorHandle = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.28, 0.12), d),
+      mats.metalPole,
+    );
+    doorHandle.position.set(1.12, -0.06, 0.055);
+    doorPivot.add(doorPanel, doorHandle);
+    g.add(doorPivot);
+
+    const rrRoomId = isFemale ? 'restroom_female' : 'restroom_male';
+    doorAnimators[rrRoomId] = {
+      pivots: [{ pivot: doorPivot, closedAngle: 0, openAngle: -1.72 }],
+      currentOpen: 0,
+      targetOpen: 0,
+    };
+    pendingEntries.push({
+      id: rrRoomId,
+      doorKey: rrRoomId,
+      localGroup: g,
+      approach: new THREE.Vector3(doorX - 0.55, 0.06, depth / 2 + 2.85),
+      doorFront: new THREE.Vector3(doorX, 0.08, depth / 2 + 0.95),
+      inside: new THREE.Vector3(doorX - 0.35, 0.44, 0.85),
+      camOutside: new THREE.Vector3(doorX + 1.05, 2.15, depth / 2 + 4.35),
+      camDoor: new THREE.Vector3(doorX + 0.1, 1.88, depth / 2 + 0.55),
+      camInside: new THREE.Vector3(doorX + 0.2, 1.9, 1.45),
+      camInsideLook: new THREE.Vector3(-0.35, 1.25, -2.0),
+    });
+
+    // ------------------------------------------------------------------------
+    // RESTROOM INTERIOR FIXTURES: 3 Cubicles with Toilets (โถส้วม) & Buckets (ถังน้ำ)
+    // ------------------------------------------------------------------------
+    const bucketMat = isFemale ? femaleBucketMat : maleBucketMat;
+    const stallCenters = [-2.65, -0.95, 0.75];
+
+    stallCenters.forEach((sx, idx) => {
+      // Cubicle left divider wall
+      const divL = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.08, 1.85, 1.95), d),
+        stallDividerMat,
+      );
+      divL.position.set(sx - 0.84, 0.42 + 0.925, -1.72);
+      g.add(divL);
+
+      if (idx === stallCenters.length - 1) {
+        const divR = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.08, 1.85, 1.95), d),
+          stallDividerMat,
+        );
+        divR.position.set(sx + 0.84, 0.42 + 0.925, -1.72);
+        g.add(divR);
+      }
+
+      // Stall door swung halfway open so toilet + water bucket are visible
+      const stallDoorPivot = new THREE.Group();
+      stallDoorPivot.position.set(sx - 0.78, 0.42 + 0.88, -0.76);
+      stallDoorPivot.rotation.y = 0.88;
+      const stallDoor = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.18, 1.65, 0.06), d),
+        trimMat,
+      );
+      stallDoor.position.set(0.59, 0, 0);
+      stallDoorPivot.add(stallDoor);
+      g.add(stallDoorPivot);
+
+      // Porcelain Toilet (โถส้วม) + Water Bucket & Dipper (ถังน้ำและขัน)
+      const fixture = buildToiletAndBucket(bucketMat);
+      fixture.position.set(sx - 0.14, 0.42, -2.18);
+      g.add(fixture);
+    });
+
+    // Reserve Big Water Barrel (ถังเก็บน้ำขนาดใหญ่) + Cleaning Mop Bucket in corner
+    const reserveDrum = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.42, 0.38, 0.92, 14), d),
+      bucketMat,
+    );
+    reserveDrum.position.set(2.95, 0.42 + 0.46, -2.15);
+    const reserveWater = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.38, 0.38, 0.04, 14), d),
+      toiletWaterMat,
+    );
+    reserveWater.position.set(2.95, 0.42 + 0.86, -2.15);
+    g.add(reserveDrum, reserveWater);
+
+    if (!isFemale) {
+      // Men's Restroom: 2 Porcelain Wall-Mounted Urinals (โถปัสสาวะชาย) + dividers on East wall
+      [-0.65, 0.75].forEach((uz) => {
+        const urinalBody = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.22, 0.16, 0.56, 12), d),
+          porcelainMat,
+        );
+        urinalBody.position.set(width / 2 - 0.36, 1.25, uz);
+        const urinalFlush = new THREE.Mesh(
+          trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 0.28, 8), d),
+          mats.metalPole,
+        );
+        urinalFlush.position.set(width / 2 - 0.28, 1.64, uz);
+        g.add(urinalBody, urinalFlush);
+      });
+      const urinalDiv = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.48, 0.95, 0.06), d),
+        stallDividerMat,
+      );
+      urinalDiv.position.set(width / 2 - 0.36, 1.32, 0.05);
+      g.add(urinalDiv);
+
+      // Men's interior corner handwash sink
+      const mSinkBase = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.15, 0.78, 0.52), d),
+        trimMat,
+      );
+      mSinkBase.position.set(-2.9, 0.8, 1.85);
+      const mSinkBasin = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.22, 0.16, 0.12, 12), d),
+        porcelainMat,
+      );
+      mSinkBasin.position.set(-2.9, 1.22, 1.85);
+      g.add(mSinkBase, mSinkBasin);
+    } else {
+      // Women's Restroom: Interior full-length mirror & floral counter shelf
+      const innerShelf = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.25, 0.74, 0.48), d),
+        trimMat,
+      );
+      innerShelf.position.set(2.85, 0.79, 0.25);
+      const cleanBucket = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.2, 0.16, 0.34, 12), d),
+        femaleBucketMat,
+      );
+      cleanBucket.position.set(2.85, 0.59, -0.85);
+      g.add(innerShelf, cleanBucket);
+    }
+
+    // Bright interior ceiling lamps so toilets & buckets shine crisply
+    [-1.8, 1.8].forEach((lx) => {
+      const tube = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.3, 0.08, 0.24), d),
+        vanityLightMat,
+      );
+      tube.position.set(lx, 0.38 + height - 0.1, -0.2);
+      g.add(tube);
+    });
+    addNightPointLight(g, 0, 2.7, -0.4, 0xfff3c4, 14, 10, nightRefs);
 
     // Front Porch Awning & Support Columns
     const canopyWidth = isFemale ? 5.6 : 3.6;
@@ -6289,6 +10135,9 @@ function buildSplitRestrooms(
   });
 
   restroomGroup.add(femaleBath, maleBath);
+  registerClickable(restroomGroup, 'restrooms', clickables);
+  registerClickable(femaleBath, 'restroom_female', clickables);
+  registerClickable(maleBath, 'restroom_male', clickables);
   return restroomGroup;
 }
 
